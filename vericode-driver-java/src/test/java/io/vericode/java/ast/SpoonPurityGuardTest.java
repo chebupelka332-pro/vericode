@@ -290,4 +290,74 @@ class SpoonPurityGuardTest {
         assertThat(v).extracting(ViolationItem::ruleId).containsExactlyInAnyOrder("VC-WIRE-01", "VC-WIRE-02");
         assertThat(v).allMatch(i -> i.file().equals("src/main/java/com/acme/FatAdapter.java"));
     }
+
+    @Test
+    void wildcardForbiddenImportsAreFlagged() throws IOException {
+        List<ViolationItem> v = capsule("""
+                import lombok.*;
+                import java.io.*;
+                import java.lang.reflect.*;
+                public class Refund { }
+                """);
+        assertThat(ids(v)).containsExactlyInAnyOrder("VC-PURE-04", "VC-PURE-03", "VC-ANTI-01");
+    }
+
+    @Test
+    void externalRecordAndEnumNotInSignatureAreAllowedWhileExternalServiceIsBlocked() throws IOException {
+        write("src/main/java/com/acme/Money.java",
+                "package com.acme;\npublic record Money(int cents) { public int doubled() { return cents * 2; } }\n");
+        write("src/main/java/com/acme/Currency.java",
+                "package com.acme;\npublic enum Currency { USD, EUR }\n");
+        write("src/main/java/com/acme/AuditClient.java",
+                "package com.acme;\npublic interface AuditClient { void ping(); }\n");
+        List<ViolationItem> ok = capsule("""
+                public class Refund {
+                    public int execute(Money m, Currency c) {
+                        return m.doubled() + c.name().length();
+                    }
+                }
+                """);
+        assertThat(ok).isEmpty();
+
+        Path badFile = write("src/main/java/com/acme/BadRefund.java", """
+                package com.acme;
+                public class BadRefund {
+                    private final AuditClient client;
+                    public BadRefund(AuditClient client) { this.client = client; }
+                    public void execute() { client.ping(); }
+                }
+                """);
+        List<ViolationItem> bad = guard.checkCapsulePurity(root, badFile, spec());
+        assertThat(ids(bad)).containsExactly("VC-PURE-05");
+    }
+
+    @Test
+    void recordStaticFieldsAreStillCheckedByPure01() throws IOException {
+        List<ViolationItem> v = capsule("""
+                public class Refund {
+                    public record BadRecord(int x) {
+                        static int MUTABLE = 1;
+                    }
+                }
+                """);
+        assertThat(ids(v)).containsExactly("VC-PURE-01");
+    }
+
+    @Test
+    void harnessCoverageRejectsDisabledEnclosingClass() throws IOException {
+        Path check = write("src/test/java/com/acme/DisabledCheck.java", """
+                package com.acme;
+                import io.vericode.spi.ChecksRule;
+                import org.junit.jupiter.api.Disabled;
+                import org.junit.jupiter.api.Assertions;
+                @Disabled
+                public class DisabledCheck {
+                    @ChecksRule("R1")
+                    void r1() { Assertions.assertTrue(true); }
+                }
+                """);
+        PassportSpec s = spec(List.of(), List.of(new RuleDef("R1", "a")));
+        List<ViolationItem> v = guard.checkSpecHarnessCoverage(check, s);
+        assertThat(v).extracting(ViolationItem::ruleId).containsExactly("R1");
+    }
 }

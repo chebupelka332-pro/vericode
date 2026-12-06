@@ -78,23 +78,31 @@ public class SpoonPurityGuard {
 
     public List<ViolationItem> checkCapsulePurity(Path workspaceRoot, Path capsuleJavaFile, PassportSpec spec,
                                                   VericodeConfig config) {
-        Path file = resolve(workspaceRoot, capsuleJavaFile);
-        String display = display(workspaceRoot, file);
-        CtModel model = SpoonSupport.buildModel(List.of(file));
+        Path root = workspaceRoot.toAbsolutePath().normalize();
+        Path file = resolve(root, capsuleJavaFile);
+        String display = display(root, file);
+        List<Path> modelFiles = collectSourceFiles(root, file, config);
+        CtModel model = SpoonSupport.buildModel(modelFiles);
         Violations out = new Violations(display);
-        Set<String> ports = discoverPorts(workspaceRoot, model, spec);
-        Set<String> modelTypeNames = collectModelTypeNames(model);
+        Set<String> ports = discoverPorts(root, model, spec);
+        Set<String> capsuleTypeNames = collectCapsuleTypeNames(model, file);
+        Set<String> externalValueTypes = collectExternalValueTypes(model, file, ports);
         Set<String> signatureTypes = collectSignatureTypes(spec);
 
         for (CompilationUnit cu : model.getRootPackage().getFactory().CompilationUnit().getMap().values()) {
-            checkImports(cu, out);
+            if (isSameFile(cu.getFile(), file)) {
+                checkImports(cu, out);
+            }
         }
         for (CtType<?> type : model.getAllTypes()) {
+            if (!type.getPosition().isValidPosition() || !isSameFile(type.getPosition().getFile(), file)) {
+                continue;
+            }
             checkFieldsAndMutators(type, out);
             checkNulls(type, config, out);
             checkNondeterminism(type, out);
             checkFrameworkReferences(type, out);
-            checkPorts(type, spec, ports, modelTypeNames, signatureTypes, out);
+            checkPorts(type, spec, ports, capsuleTypeNames, externalValueTypes, signatureTypes, out);
             checkAntiCheat(type, out);
         }
         return out.items();
@@ -105,7 +113,7 @@ public class SpoonPurityGuard {
         CtModel model = SpoonSupport.buildModel(List.of(file));
         Set<String> covered = new HashSet<>();
         for (CtMethod<?> method : model.getElements(new TypeFilter<>(CtMethod.class))) {
-            if (SpoonSupport.hasAnnotation(method, "Disabled")) {
+            if (isDisabled(method)) {
                 continue;
             }
             CtAnnotation<?> annotation = SpoonSupport.findAnnotation(method, "ChecksRule");
@@ -267,21 +275,24 @@ public class SpoonPurityGuard {
     private void checkImports(CompilationUnit cu, Violations out) {
         for (CtImport anImport : cu.getImports()) {
             String imported = extractImportName(anImport);
+            String normalized = imported.endsWith(".*")
+                    ? imported.substring(0, imported.length() - 1)
+                    : (imported + ".");
             int line = SpoonSupport.line(anImport);
             for (String prefix : FRAMEWORK_PREFIXES) {
-                if (imported.startsWith(prefix)) {
+                if (normalized.startsWith(prefix)) {
                     out.add("VC-PURE-04", "Framework and ORM imports are forbidden inside a capsule", line,
                             "Remove import " + imported + "; capsule must be framework-free");
                 }
             }
             for (String prefix : IO_PREFIXES) {
-                if (imported.startsWith(prefix) && !imported.equals("java.io.Serializable")) {
+                if (normalized.startsWith(prefix) && !imported.equals("java.io.Serializable")) {
                     out.add("VC-PURE-03", "Direct I/O is forbidden inside a capsule", line,
                             "Remove import " + imported + "; route I/O through an @EffectPort");
                 }
             }
             for (String prefix : REFLECTION_PREFIXES) {
-                if (imported.startsWith(prefix)) {
+                if (normalized.startsWith(prefix)) {
                     out.add("VC-ANTI-01", "Reflection is forbidden inside a capsule", line,
                             "Remove import " + imported);
                 }
@@ -308,7 +319,8 @@ public class SpoonPurityGuard {
 
     private void checkFieldsAndMutators(CtType<?> type, Violations out) {
         for (CtField<?> field : type.getElements(new TypeFilter<>(CtField.class))) {
-            if (field.isImplicit() || field instanceof CtEnumValue<?> || field.getDeclaringType() instanceof CtRecord
+            boolean recordComponent = field.getDeclaringType() instanceof CtRecord && !field.isStatic();
+            if (field.isImplicit() || field instanceof CtEnumValue<?> || recordComponent
                     || field.getDeclaringType().isInterface()) {
                 continue;
             }
@@ -445,7 +457,8 @@ public class SpoonPurityGuard {
     }
 
     private void checkPorts(CtType<?> type, PassportSpec spec, Set<String> ports,
-                            Set<String> modelTypeNames, Set<String> signatureTypes, Violations out) {
+                            Set<String> capsuleTypeNames, Set<String> externalValueTypes,
+                            Set<String> signatureTypes, Violations out) {
         Map<String, Set<String>> allowed = new LinkedHashMap<>();
         for (EffectAllowance effect : spec.effects()) {
             allowed.computeIfAbsent(SpoonSupport.simpleName(effect.port()), k -> new HashSet<>()).addAll(effect.methods());
@@ -461,7 +474,8 @@ public class SpoonPurityGuard {
             String ownerQualified = targetType != null ? targetType.getQualifiedName() : ownerSimple;
             String method = invocation.getExecutable().getSimpleName();
 
-            if (isAllowedNonPortOwner(ownerSimple, ownerQualified, targetType, modelTypeNames, signatureTypes, ports)) {
+            if (isAllowedNonPortOwner(ownerSimple, ownerQualified, targetType,
+                    capsuleTypeNames, externalValueTypes, signatureTypes, ports)) {
                 continue;
             }
             Set<String> methods = allowed.getOrDefault(ownerQualified, allowed.get(ownerSimple));
@@ -474,11 +488,13 @@ public class SpoonPurityGuard {
     }
 
     private boolean isAllowedNonPortOwner(String simple, String qualified, CtTypeReference<?> typeRef,
-                                          Set<String> modelTypeNames, Set<String> signatureTypes, Set<String> ports) {
+                                          Set<String> capsuleTypeNames, Set<String> externalValueTypes,
+                                          Set<String> signatureTypes, Set<String> ports) {
         if (ports.contains(simple) || ports.contains(qualified)) {
             return false;
         }
-        if (simple.isEmpty() || modelTypeNames.contains(simple) || modelTypeNames.contains(qualified)
+        if (simple.isEmpty() || capsuleTypeNames.contains(simple) || capsuleTypeNames.contains(qualified)
+                || externalValueTypes.contains(simple) || externalValueTypes.contains(qualified)
                 || signatureTypes.contains(simple) || signatureTypes.contains(qualified)) {
             return true;
         }
@@ -533,11 +549,70 @@ public class SpoonPurityGuard {
         }
     }
 
-    private Set<String> collectModelTypeNames(CtModel model) {
+    private boolean isDisabled(CtMethod<?> method) {
+        if (SpoonSupport.hasAnnotation(method, "Disabled")) {
+            return true;
+        }
+        CtType<?> owner = method.getDeclaringType();
+        while (owner != null) {
+            if (SpoonSupport.hasAnnotation(owner, "Disabled")) {
+                return true;
+            }
+            owner = owner.getDeclaringType();
+        }
+        return false;
+    }
+
+    private List<Path> collectSourceFiles(Path root, Path capsuleFile, VericodeConfig config) {
+        Set<Path> files = new java.util.LinkedHashSet<>();
+        files.add(capsuleFile);
+        List<String> sourceRoots = config == null || config.sourceRoots().isEmpty()
+                ? List.of("src/main/java")
+                : config.sourceRoots();
+        for (String sourceRoot : sourceRoots) {
+            Path dir = root.resolve(sourceRoot).toAbsolutePath().normalize();
+            if (!Files.isDirectory(dir)) {
+                continue;
+            }
+            try (Stream<Path> walk = Files.walk(dir, 16)) {
+                walk.filter(Files::isRegularFile)
+                        .filter(p -> p.toString().endsWith(".java"))
+                        .map(p -> p.toAbsolutePath().normalize())
+                        .forEach(files::add);
+            } catch (IOException ignored) {
+            }
+        }
+        return new ArrayList<>(files);
+    }
+
+    private boolean isSameFile(java.io.File candidate, Path target) {
+        return candidate != null && candidate.toPath().toAbsolutePath().normalize().equals(target);
+    }
+
+    private Set<String> collectCapsuleTypeNames(CtModel model, Path capsuleFile) {
         Set<String> names = new HashSet<>();
         for (CtType<?> type : model.getAllTypes()) {
-            names.add(type.getSimpleName());
-            names.add(type.getQualifiedName());
+            if (type.getPosition().isValidPosition() && isSameFile(type.getPosition().getFile(), capsuleFile)) {
+                names.add(type.getSimpleName());
+                names.add(type.getQualifiedName());
+            }
+        }
+        return names;
+    }
+
+    private Set<String> collectExternalValueTypes(CtModel model, Path capsuleFile, Set<String> ports) {
+        Set<String> names = new HashSet<>();
+        for (CtType<?> type : model.getAllTypes()) {
+            if (type.getPosition().isValidPosition() && isSameFile(type.getPosition().getFile(), capsuleFile)) {
+                continue;
+            }
+            if (ports.contains(type.getSimpleName()) || ports.contains(type.getQualifiedName())) {
+                continue;
+            }
+            if (type instanceof CtRecord || type.isEnum()) {
+                names.add(type.getSimpleName());
+                names.add(type.getQualifiedName());
+            }
         }
         return names;
     }

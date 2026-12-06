@@ -164,6 +164,20 @@ class BuildClasspathResolverTest {
                 "src/test/java/com/acme/billing/LegacyTests.java");
     }
 
+    @Test
+    void hungBuildToolKeepingStdoutOpenTimesOutAndFallsBack() throws IOException {
+        Files.writeString(root.resolve("pom.xml"), "<project/>");
+        Path mvnw = root.resolve("mvnw");
+        Files.writeString(mvnw, "#!/usr/bin/env bash\nsleep 10\n");
+        mvnw.toFile().setExecutable(true);
+        Files.createDirectories(root.resolve("target/classes"));
+
+        BuildClasspathResolver resolver = new BuildClasspathResolver(1);
+        List<Path> cp = resolver.resolveProjectClasspath(root);
+
+        assertThat(cp).containsExactly(root.toAbsolutePath().normalize().resolve("target/classes"));
+    }
+
     private void writeFile(String relative, String content) throws IOException {
         Path file = root.resolve(relative);
         Files.createDirectories(file.getParent());

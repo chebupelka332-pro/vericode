@@ -52,7 +52,11 @@ public class BuildClasspathResolver {
     private final CommandRunner runner;
 
     public BuildClasspathResolver() {
-        this(BuildClasspathResolver::runProcess);
+        this(COMMAND_TIMEOUT_SECONDS);
+    }
+
+    BuildClasspathResolver(long timeoutSeconds) {
+        this((workingDir, command) -> runProcess(workingDir, command, timeoutSeconds));
     }
 
     public BuildClasspathResolver(CommandRunner runner) {
@@ -357,22 +361,30 @@ public class BuildClasspathResolver {
         return result;
     }
 
-    private static CommandResult runProcess(Path workingDir, List<String> command) throws IOException {
-        Process process = new ProcessBuilder(command)
-                .directory(workingDir.toFile())
-                .redirectError(ProcessBuilder.Redirect.DISCARD)
-                .start();
+    private static CommandResult runProcess(Path workingDir, List<String> command, long timeoutSeconds)
+            throws IOException {
+        Path stdoutFile = Files.createTempFile("vericode-cp-", ".out");
         try {
-            byte[] out = process.getInputStream().readAllBytes();
-            if (!process.waitFor(COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            Process process = new ProcessBuilder(command)
+                    .directory(workingDir.toFile())
+                    .redirectOutput(stdoutFile.toFile())
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            try {
+                if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                    process.waitFor(5, TimeUnit.SECONDS);
+                    return new CommandResult(-1, "");
+                }
+                String stdout = Files.readString(stdoutFile, StandardCharsets.UTF_8);
+                return new CommandResult(process.exitValue(), stdout);
+            } catch (InterruptedException e) {
                 process.destroyForcibly();
+                Thread.currentThread().interrupt();
                 return new CommandResult(-1, "");
             }
-            return new CommandResult(process.exitValue(), new String(out, StandardCharsets.UTF_8));
-        } catch (InterruptedException e) {
-            process.destroyForcibly();
-            Thread.currentThread().interrupt();
-            return new CommandResult(-1, "");
+        } finally {
+            Files.deleteIfExists(stdoutFile);
         }
     }
 }
