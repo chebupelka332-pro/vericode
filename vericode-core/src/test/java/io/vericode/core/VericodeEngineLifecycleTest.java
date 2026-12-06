@@ -249,6 +249,67 @@ class VericodeEngineLifecycleTest {
     }
 
     @Test
+    void enforcesPhaseAndCapsuleGuardsAndVerifiesCiCheckoutWithoutLocalVault() throws IOException {
+        Path workspace = Files.createDirectories(tempDir.resolve("guards-repo"));
+        Path vaultDir = Files.createDirectories(tempDir.resolve("vault-guards"));
+        FakeDriver driver = new FakeDriver();
+        VericodeEngine engine = new VericodeEngine(vaultDir, List.of(driver));
+        engine.initWorkspace(workspace, ProjectMode.TEAM);
+
+        Path capFile = workspace.resolve("src/main/java/com/acme/billing/RefundOrderCapsule.java");
+        Path portFile = workspace.resolve("src/main/java/com/acme/billing/OrderPort.java");
+        Files.createDirectories(capFile.getParent());
+        Files.writeString(capFile, "package com.acme.billing; class RefundOrderCapsule {}");
+        Files.writeString(portFile, "package com.acme.billing; interface OrderPort {}");
+        Files.writeString(workspace.resolve(".vericode/specs/RefundOrder.yaml"), """
+                capsule: RefundOrder
+                targetClass: com.acme.billing.RefundOrderCapsule
+                entryMethod: execute
+                rules:
+                  - id: R1
+                    text: Rule 1
+                """);
+        Files.writeString(workspace.resolve(".vericode/harnesses/RefundOrderCheck.java"), "class RefundOrderCheck {}");
+
+        assertThat(engine.verify(workspace, "RefundOrder").status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(engine.wireCheck(workspace, "RefundOrder").status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(engine.status(workspace).state().phase()).isEqualTo(TaskPhase.IDLE);
+
+        VericodeEngine noDriverEngine = new VericodeEngine(vaultDir, List.of());
+        assertThat(noDriverEngine.verifyAll(workspace)).isEmpty();
+
+        assertThat(engine.lockSpec(workspace, "RefundOrder").status()).isEqualTo(VerifyStatus.PASSED);
+        SpecValidationResult relockWhileLocked = engine.lockSpec(workspace, "RefundOrder");
+        assertThat(relockWhileLocked.status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(relockWhileLocked.failedGate()).isEqualTo(VerifyGate.TAMPER_CHECK);
+        assertThat(relockWhileLocked.violations()).extracting(ViolationItem::ruleId).contains("ALREADY_LOCKED");
+
+        assertThat(engine.verify(workspace, "WrongCapsule").status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(engine.wireCheck(workspace, "RefundOrder").status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(engine.status(workspace).state().phase()).isEqualTo(TaskPhase.LOCKED_IMPL);
+
+        assertThat(engine.verify(workspace, "RefundOrder").status()).isEqualTo(VerifyStatus.PASSED);
+        assertThat(engine.wireCheck(workspace, "WrongCapsule").status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(engine.status(workspace).state().phase()).isEqualTo(TaskPhase.WIRING);
+        assertThat(engine.wireCheck(workspace, "RefundOrder").status()).isEqualTo(VerifyStatus.PASSED);
+        SpecValidationResult relockCertified = engine.lockSpec(workspace, "RefundOrder");
+        assertThat(relockCertified.status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(relockCertified.failedGate()).isEqualTo(VerifyGate.TAMPER_CHECK);
+        assertThat(relockCertified.violations()).extracting(ViolationItem::ruleId).contains("ALREADY_LOCKED");
+
+        Path freshCiVault = Files.createDirectories(tempDir.resolve("ci-empty-vault"));
+        VericodeEngine ciEngine = new VericodeEngine(freshCiVault, List.of(driver));
+        Map<String, VerificationReport> cleanCi = ciEngine.verifyAll(workspace);
+        assertThat(cleanCi.get("RefundOrder").status()).isEqualTo(VerifyStatus.PASSED);
+
+        Files.writeString(capFile, "package com.acme.billing; class RefundOrderCapsule { int drift = 1; }");
+        Map<String, VerificationReport> tamperedCi = ciEngine.verifyAll(workspace);
+        assertThat(tamperedCi.get("RefundOrder").status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(tamperedCi.get("RefundOrder").failedGate()).isEqualTo(VerifyGate.TAMPER_CHECK);
+        assertThat(tamperedCi.get("RefundOrder").restoredTamperedFiles()).isEmpty();
+    }
+
+    @Test
     void supportsTeamModeGitignoreAndGitWorktreeExclude() throws IOException {
         Path vaultDir = Files.createDirectories(tempDir.resolve("vault"));
         VericodeEngine engine = new VericodeEngine(vaultDir, List.of(new FakeDriver()));

@@ -113,6 +113,43 @@ public final class VericodeEngine {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
         ProjectWorkspaceManager.validateCapsuleId(capsuleId);
         VericodeConfig config = workspaceManager.initIfMissing(workspaceRoot);
+        TaskState state = workspaceManager.readState(workspaceRoot);
+        LocksRegistry locks = workspaceManager.readLocks(workspaceRoot);
+
+        if (state.phase() == TaskPhase.LOCKED_IMPL
+                || state.phase() == TaskPhase.WIRING
+                || state.phase() == TaskPhase.AWAITING_HUMAN) {
+            return new SpecValidationResult(
+                    VerifyStatus.FAILED,
+                    VerifyGate.TAMPER_CHECK,
+                    null,
+                    List.of(),
+                    List.of(new ViolationItem(
+                            "ALREADY_LOCKED",
+                            "Cannot lock spec while task is in phase " + state.phase() + ".",
+                            ProjectWorkspaceManager.specRelativePath(capsuleId),
+                            0,
+                            Map.of(),
+                            "Finish or unlock the active capsule before locking a spec."
+                    ))
+            );
+        }
+        if (locks.capsules().containsKey(capsuleId)) {
+            return new SpecValidationResult(
+                    VerifyStatus.FAILED,
+                    VerifyGate.TAMPER_CHECK,
+                    null,
+                    List.of(),
+                    List.of(new ViolationItem(
+                            "ALREADY_LOCKED",
+                            "Capsule '" + capsuleId + "' is already certified in locks.json.",
+                            ProjectWorkspaceManager.specRelativePath(capsuleId),
+                            0,
+                            Map.of(),
+                            "Call requestUnlock and unlock before modifying and re-locking a certified capsule."
+                    ))
+            );
+        }
         LanguageDriver driver = requireDriver(workspaceRoot);
 
         Path specFile = workspaceManager.specFile(workspaceRoot, capsuleId);
@@ -187,7 +224,8 @@ public final class VericodeEngine {
         LanguageDriver driver = requireDriver(workspaceRoot);
 
         int maxAttempts = resolveMaxAttempts(state, config);
-        if (state.phase() == TaskPhase.AWAITING_HUMAN) {
+        if (state.phase() != TaskPhase.LOCKED_IMPL || !capsuleId.equals(state.activeCapsuleId())) {
+            String ruleId = state.phase() == TaskPhase.AWAITING_HUMAN ? "AWAITING_HUMAN" : "INVALID_PHASE";
             return new VerificationReport(
                     VerifyStatus.FAILED,
                     state.attempt(),
@@ -195,12 +233,15 @@ public final class VericodeEngine {
                     VerifyGate.TAMPER_CHECK,
                     0, 0, 0, 0, 0,
                     List.of(new ViolationItem(
-                            "AWAITING_HUMAN",
-                            "Verification halted pending human unlock (" + state.awaitingReason() + ").",
+                            ruleId,
+                            "verify requires phase LOCKED_IMPL for active capsule '" + capsuleId
+                                    + "', but state is " + state.phase() + " (active=" + state.activeCapsuleId() + ").",
                             ProjectWorkspaceManager.specRelativePath(capsuleId),
                             0,
                             Map.of(),
-                            "Ask the user to unlock via `vericode unlock` or prompt confirmation."
+                            state.phase() == TaskPhase.AWAITING_HUMAN
+                                    ? "Ask the user to unlock via `vericode unlock` or prompt confirmation."
+                                    : "Call lockSpec('" + capsuleId + "') before running verify."
                     )),
                     List.of()
             );
@@ -311,6 +352,9 @@ public final class VericodeEngine {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
         VericodeConfig config = workspaceManager.readConfig(workspaceRoot);
         LocksRegistry locks = workspaceManager.readLocks(workspaceRoot);
+        if (locks.capsules().isEmpty()) {
+            return Map.of();
+        }
         LanguageDriver driver = requireDriver(workspaceRoot);
         VerificationConfig verifyConfig = toVerificationConfig(config);
 
@@ -347,6 +391,25 @@ public final class VericodeEngine {
         TaskState state = workspaceManager.readState(workspaceRoot);
         LocksRegistry locks = workspaceManager.readLocks(workspaceRoot);
         LanguageDriver driver = requireDriver(workspaceRoot);
+
+        if (state.phase() != TaskPhase.WIRING || !capsuleId.equals(state.activeCapsuleId())) {
+            return new WiringReport(
+                    VerifyStatus.FAILED,
+                    VerifyGate.WIRING_CHECK,
+                    0,
+                    List.of(),
+                    List.of(new ViolationItem(
+                            "INVALID_PHASE",
+                            "wireCheck requires phase WIRING for active capsule '" + capsuleId
+                                    + "', but state is " + state.phase() + " (active=" + state.activeCapsuleId() + ").",
+                            ProjectWorkspaceManager.specRelativePath(capsuleId),
+                            0,
+                            Map.of(),
+                            "Complete lockSpec and verify before running wireCheck."
+                    )),
+                    null
+            );
+        }
 
         List<String> restored = checkTamper(workspaceRoot, capsuleId, state, locks);
         if (!restored.isEmpty()) {

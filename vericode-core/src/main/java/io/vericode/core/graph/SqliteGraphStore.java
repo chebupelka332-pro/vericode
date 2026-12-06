@@ -57,14 +57,27 @@ public final class SqliteGraphStore implements AutoCloseable {
     public SqliteGraphStore(Path workspaceRoot) {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
         Path dbPath = workspaceRoot.resolve(".vericode").resolve("index.db").toAbsolutePath().normalize();
+        Connection conn = null;
         try {
             Files.createDirectories(dbPath.getParent());
-            this.connection = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
+            conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
+            this.connection = conn;
             initializeSchema();
         } catch (IOException e) {
+            closeQuietly(conn);
             throw new UncheckedIOException("Failed to create index directory for " + dbPath, e);
         } catch (SQLException e) {
+            closeQuietly(conn);
             throw new IllegalStateException("Failed to open SQLite graph store at " + dbPath, e);
+        }
+    }
+
+    private static void closeQuietly(Connection conn) {
+        if (conn != null) {
+            try {
+                conn.close();
+            } catch (SQLException ignored) {
+            }
         }
     }
 
@@ -119,7 +132,13 @@ public final class SqliteGraphStore implements AutoCloseable {
         int maxChars = Math.max(0, maxTokens) * CHARS_PER_TOKEN;
 
         List<String> seedIds = findSeedNodeIds(query);
+        if (seedIds.size() > 50) {
+            seedIds = seedIds.subList(0, 50);
+        }
         List<GraphNode> nodes = seedIds.isEmpty() ? List.of() : traverseGraphNodes(seedIds, safeDepth);
+        if (nodes.size() > 400) {
+            nodes = nodes.subList(0, 400);
+        }
         List<String> nodeIds = nodes.stream().map(GraphNode::id).toList();
         List<GraphEdge> edges = nodeIds.isEmpty() ? List.of() : loadEdgesBetween(nodeIds);
         List<PassportNodeSummary> passports = loadMatchingPassports(query, nodeIds);
@@ -470,6 +489,7 @@ public final class SqliteGraphStore implements AutoCloseable {
                   AND (INSTR(LOWER(capsule_id), ?) > 0
                     OR INSTR(LOWER(COALESCE(summary, '')), ?) > 0
                     OR INSTR(LOWER(spec_path), ?) > 0)
+                LIMIT 50
                 """;
         List<String> ids = new ArrayList<>();
         try (PreparedStatement ps = connection.prepareStatement(sql)) {

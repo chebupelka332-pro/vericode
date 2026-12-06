@@ -82,4 +82,47 @@ class SnapshotVaultTest {
         assertThatThrownBy(() -> vault.snapshotFiles(workspace, "Cap", List.of("escape.txt")))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void replacesTamperedSymlinkAndDirectoryWithOriginalVaultBytes() throws IOException {
+        Path workspace = Files.createDirectories(tempDir.resolve("ws-tamper"));
+        Path outside = Files.createDirectories(tempDir.resolve("outside-tamper"));
+        Path outsideTarget = outside.resolve("outside.txt");
+        Files.writeString(outsideTarget, "DO_NOT_OVERWRITE");
+
+        Path vaultDir = Files.createDirectories(tempDir.resolve("vault-tamper"));
+        SnapshotVault vault = new SnapshotVault(vaultDir);
+
+        Path specFile = workspace.resolve(".vericode/specs/Cap.yaml");
+        Path harnessFile = workspace.resolve(".vericode/harnesses/CapCheck.java");
+        Files.createDirectories(specFile.getParent());
+        Files.createDirectories(harnessFile.getParent());
+        byte[] specBytes = "capsule: Cap\n".getBytes(StandardCharsets.UTF_8);
+        byte[] harnessBytes = "class CapCheck {}\n".getBytes(StandardCharsets.UTF_8);
+        Files.write(specFile, specBytes);
+        Files.write(harnessFile, harnessBytes);
+
+        Map<String, String> hashes = vault.snapshotFiles(
+                workspace,
+                "Cap",
+                List.of(".vericode/specs/Cap.yaml", ".vericode/harnesses/CapCheck.java")
+        );
+
+        Files.delete(specFile);
+        Files.createSymbolicLink(specFile, outsideTarget);
+        Files.delete(harnessFile);
+        Files.createDirectories(harnessFile.resolve("nested"));
+        Files.writeString(harnessFile.resolve("nested/junk.txt"), "junk");
+
+        List<String> restored = vault.verifyAndRestore(workspace, "Cap", hashes);
+        assertThat(restored).containsExactlyInAnyOrder(
+                ".vericode/specs/Cap.yaml",
+                ".vericode/harnesses/CapCheck.java"
+        );
+        assertThat(Files.isSymbolicLink(specFile)).isFalse();
+        assertThat(Files.isRegularFile(harnessFile)).isTrue();
+        assertThat(Files.readAllBytes(specFile)).isEqualTo(specBytes);
+        assertThat(Files.readAllBytes(harnessFile)).isEqualTo(harnessBytes);
+        assertThat(Files.readString(outsideTarget)).isEqualTo("DO_NOT_OVERWRITE");
+    }
 }

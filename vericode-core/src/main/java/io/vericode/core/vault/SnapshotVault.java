@@ -151,18 +151,22 @@ public final class SnapshotVault {
         List<String> restored = new ArrayList<>();
 
         for (Map.Entry<String, String> entry : expectedSha256.entrySet()) {
-            String normRel = normalizeAndValidatePath(realRoot, entry.getKey());
+            String normRel = normalizeRelativeStructure(realRoot, entry.getKey());
             String expectedHash = entry.getValue();
             Path diskFile = realRoot.resolve(normRel);
 
             boolean matches = false;
-            try {
-                if (Files.isRegularFile(diskFile, LinkOption.NOFOLLOW_LINKS)) {
-                    String actualHash = sha256Hex(Files.readAllBytes(diskFile));
-                    matches = actualHash.equalsIgnoreCase(expectedHash);
+            boolean isSymlink = Files.isSymbolicLink(diskFile);
+            boolean isDir = Files.isDirectory(diskFile, LinkOption.NOFOLLOW_LINKS);
+            if (!isSymlink && !isDir) {
+                try {
+                    if (Files.isRegularFile(diskFile, LinkOption.NOFOLLOW_LINKS)) {
+                        String actualHash = sha256Hex(Files.readAllBytes(diskFile));
+                        matches = actualHash.equalsIgnoreCase(expectedHash);
+                    }
+                } catch (IOException e) {
+                    matches = false;
                 }
-            } catch (IOException e) {
-                matches = false;
             }
 
             if (!matches) {
@@ -170,6 +174,19 @@ public final class SnapshotVault {
                 if (!Files.isRegularFile(backupFile)) {
                     throw new IllegalStateException(
                             "Tampered file detected (" + normRel + ") but vault backup is missing at " + backupFile);
+                }
+                if (isSymlink) {
+                    try {
+                        Files.deleteIfExists(diskFile);
+                    } catch (IOException e) {
+                        throw new UncheckedIOException("Failed to remove tampered symlink: " + diskFile, e);
+                    }
+                } else if (isDir) {
+                    try {
+                        deleteRecursivelyIfExists(diskFile);
+                    } catch (IOException e) {
+                        throw new UncheckedIOException("Failed to remove tampered directory: " + diskFile, e);
+                    }
                 }
                 restoreFileAtomically(backupFile, diskFile);
                 restored.add(normRel);
@@ -216,7 +233,7 @@ public final class SnapshotVault {
         }
     }
 
-    private static String normalizeAndValidatePath(Path realRoot, String rawPath) {
+    private static String normalizeRelativeStructure(Path realRoot, String rawPath) {
         if (rawPath == null || rawPath.isBlank()) {
             throw new IllegalArgumentException("Relative path must not be null or blank");
         }
@@ -228,8 +245,17 @@ public final class SnapshotVault {
         if (!normalized.startsWith(realRoot) || normalized.equals(realRoot)) {
             throw new IllegalArgumentException("Path escapes workspace root: " + rawPath);
         }
-        validateNoSymlinkEscape(realRoot, normalized);
+        Path parent = normalized.getParent();
+        if (parent != null && !parent.equals(realRoot)) {
+            validateNoSymlinkEscape(realRoot, parent);
+        }
         return realRoot.relativize(normalized).toString().replace('\\', '/');
+    }
+
+    private static String normalizeAndValidatePath(Path realRoot, String rawPath) {
+        String rel = normalizeRelativeStructure(realRoot, rawPath);
+        validateNoSymlinkEscape(realRoot, realRoot.resolve(rel));
+        return rel;
     }
 
     private static void validateNoSymlinkEscape(Path realRoot, Path normalizedTarget) {
