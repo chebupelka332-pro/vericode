@@ -1,0 +1,26 @@
+# Local research notes & PDFs (kept out of public repo)
+/*.pdf
+/my-view.md
+
+# Gradle & JVM build outputs
+.gradle/
+.gradle-cache/
+build/
+**/build/
+out/
+target/
+*.class
+*.log
+hs_err_pid*
+
+# Vericode dogfooding / runtime state & worktrees
+.vericode/
+.agents/worktrees/
+
+# IDE & OS files
+.idea/
+*.iml
+.vscode/
+.obsidian/
+.DS_Store
+Thumbs.db
