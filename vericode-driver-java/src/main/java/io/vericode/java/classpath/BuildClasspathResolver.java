@@ -33,8 +33,10 @@ public class BuildClasspathResolver {
             allprojects {
                 tasks.register("vericodePrintClasspath") {
                     doLast {
-                        configurations.findByName("testRuntimeClasspath")?.files?.forEach {
-                            println("VC_CP=" + it.absolutePath)
+                        ["testCompileClasspath", "testRuntimeClasspath"].each { cfgName ->
+                            configurations.findByName(cfgName)?.files?.each {
+                                println("VC_CP=" + it.absolutePath)
+                            }
                         }
                     }
                 }

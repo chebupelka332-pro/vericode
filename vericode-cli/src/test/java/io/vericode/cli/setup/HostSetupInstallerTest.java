@@ -51,6 +51,7 @@ class HostSetupInstallerTest {
         assertEquals("mcp", mcp.at("/mcpServers/vericode/args/0").asText());
         JsonNode settings = JSON.readTree(project.resolve(".claude/settings.json").toFile());
         assertEquals(1, settings.at("/hooks/PreToolUse").size());
+        assertEquals("Edit|Write|MultiEdit|Bash|NotebookEdit|apply_patch", settings.at("/hooks/PreToolUse/0/matcher").asText());
         assertEquals(1, settings.at("/hooks/Stop").size());
         assertEquals(1, settings.at("/hooks/UserPromptSubmit").size());
         assertTrue(settings.at("/hooks/Stop/0/hooks/0/command").asText().contains("vericode-hook --host claude on-stop"));
@@ -69,8 +70,28 @@ class HostSetupInstallerTest {
         assertTrue(toml.contains("[mcp_servers.other]\ncommand = \"o\""));
         assertTrue(toml.contains("command = \"" + bundle.resolve("bin/vericode") + "\""));
         assertTrue(!toml.contains("\"old\""));
-        assertEquals(1, toml.split("codex_hooks", -1).length - 1);
+        assertEquals(1, toml.split("hooks = true", -1).length - 1);
+        assertTrue(toml.contains("[features]\nfoo = true\nhooks = true"));
         assertTrue(Files.isRegularFile(home.resolve(".codex/hooks.json")));
+        JsonNode codexHooks = JSON.readTree(home.resolve(".codex/hooks.json").toFile());
+        assertEquals("Edit|Write|MultiEdit|Bash|NotebookEdit|apply_patch", codexHooks.at("/hooks/PreToolUse/0/matcher").asText());
+    }
+
+    @Test
+    void codexAddsMissingFeaturesSectionAndAppendsUnderExistingSection() throws Exception {
+        installer.install("codex", home, null);
+        String freshToml = Files.readString(home.resolve(".codex/config.toml"));
+        assertTrue(freshToml.contains("[features]\nhooks = true"));
+
+        Path otherHome = tmp.resolve("codex-other");
+        Path config = otherHome.resolve(".codex/config.toml");
+        Files.createDirectories(config.getParent());
+        Files.writeString(config, "[features]\nfoo = true\n\n[analytics]\nenabled = false\n");
+        installer.install("codex", otherHome, null);
+        installer.install("codex", otherHome, null);
+        String updated = Files.readString(config);
+        assertTrue(updated.contains("[features]\nfoo = true\nhooks = true\n\n[analytics]"));
+        assertEquals(1, updated.split("hooks = true", -1).length - 1);
     }
 
     @Test
@@ -86,6 +107,19 @@ class HostSetupInstallerTest {
         assertEquals("mcp", json.at("/mcp/vericode/command/1").asText());
         assertTrue(json.at("/mcp/vericode/enabled").asBoolean());
         assertEquals(2, json.get("plugin").size());
+    }
+
+    @Test
+    void opencodePreservesObjectPluginNodeWithoutClassCast() throws Exception {
+        Path file = home.resolve(".config/opencode/opencode.json");
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, "{\"plugin\":{\"other\":{\"enabled\":true}}}");
+        installer.install("opencode", home, null);
+        installer.install("opencode", home, null);
+        JsonNode json = JSON.readTree(file.toFile());
+        assertTrue(json.get("plugin").isObject());
+        assertTrue(json.at("/plugin/other/enabled").asBoolean());
+        assertTrue(json.at("/plugin/vericode/enabled").asBoolean());
     }
 
     @Test

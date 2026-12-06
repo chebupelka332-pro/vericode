@@ -13,6 +13,10 @@ resolve_java() {
     printf '%s\n' "${VERICODE_JAVA_HOME}/bin/java"
     return 0
   fi
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/java" ]; then
+    printf '%s\n' "${JAVA_HOME}/bin/java"
+    return 0
+  fi
   for candidate in \
     "/usr/lib/jvm/java-21-temurin-jdk/bin/java" \
     "/usr/lib/jvm/java-21-openjdk/bin/java"
@@ -22,10 +26,6 @@ resolve_java() {
       return 0
     fi
   done
-  if [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/java" ]; then
-    printf '%s\n' "${JAVA_HOME}/bin/java"
-    return 0
-  fi
   if command -v java >/dev/null 2>&1; then
     command -v java
     return 0
@@ -52,8 +52,31 @@ resolve_jar() {
   xdg_jar="${XDG_DATA_HOME:-$HOME/.local/share}/vericode/lib/vericode-all.jar"
   if [ ! -f "$xdg_jar" ]; then
     mkdir -p "$(dirname -- "$xdg_jar")"
-    url="https://github.com/chebupelka332-pro/vericode/releases/latest/download/vericode-all.jar"
-    curl -fsSL "$url" -o "$xdg_jar"
+    base_url="${VERICODE_RELEASE_URL:-https://github.com/chebupelka332-pro/vericode/releases/latest/download}"
+    tmp_jar="${xdg_jar}.tmp.$$"
+    tmp_sums="${xdg_jar}.sha256.$$"
+    cleanup_download() {
+      rm -f "$tmp_jar" "$tmp_sums"
+    }
+    trap cleanup_download EXIT INT TERM
+    curl -fsSL "${base_url}/vericode-all.jar" -o "$tmp_jar"
+    if command -v sha256sum >/dev/null 2>&1; then
+      if curl -fsSL "${base_url}/SHA256SUMS.txt" -o "$tmp_sums" 2>/dev/null; then
+        expected_sha="$(awk '$2 == "vericode-all.jar" || $2 == "./vericode-all.jar" { print $1; exit }' "$tmp_sums")"
+        if [ -z "$expected_sha" ]; then
+          echo "vericode: SHA256SUMS.txt does not contain vericode-all.jar" >&2
+          exit 1
+        fi
+        actual_sha="$(sha256sum "$tmp_jar" | awk '{ print $1 }')"
+        if [ "$expected_sha" != "$actual_sha" ]; then
+          echo "vericode: SHA-256 checksum mismatch for vericode-all.jar (expected $expected_sha, got $actual_sha)" >&2
+          exit 1
+        fi
+      fi
+    fi
+    mv -f "$tmp_jar" "$xdg_jar"
+    trap - EXIT INT TERM
+    cleanup_download
   fi
   printf '%s\n' "$xdg_jar"
 }

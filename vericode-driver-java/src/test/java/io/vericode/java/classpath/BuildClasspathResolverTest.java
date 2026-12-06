@@ -71,7 +71,10 @@ class BuildClasspathResolverTest {
         assertThat(cp).containsExactly(jarOne, jarTwo);
         assertThat(runs).hasValue(1);
         assertThat(commands.get(0)).contains("--offline", "--init-script", "vericodePrintClasspath");
-        assertThat(root.resolve(".vericode/cache/extract-cp.init.gradle")).exists();
+        Path initScript = root.resolve(".vericode/cache/extract-cp.init.gradle");
+        assertThat(initScript).exists();
+        String initContent = Files.readString(initScript);
+        assertThat(initContent).contains("testCompileClasspath", "testRuntimeClasspath");
 
         Files.createDirectories(root.resolve("gradle"));
         Files.writeString(root.resolve("gradle/libs.versions.toml"), "[versions]");

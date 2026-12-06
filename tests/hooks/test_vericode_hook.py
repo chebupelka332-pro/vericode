@@ -541,6 +541,44 @@ if (!rejected) process.exit(1);
         self.assertFalse(st2["continuationActive"])
         self.assertEqual(st2["phase"], "SPEC_DRAFT")
 
+    def test_on_prompt_unlock_clears_locked_paths_idle_lines_and_capsule_lock(self):
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "AWAITING_HUMAN",
+            "attempt": 3,
+            "idleEditedLines": 12,
+            "lockedPaths": ["src/main/java/com/acme/Cap1.java", "src/test/java/com/acme/Cap1Test.java"],
+            "continuationActive": True,
+            "awaitingReason": "3 failed attempts",
+        })
+        self._write_json("locks.json", {
+            "capsules": {
+                "Cap1": {
+                    "targetClassFile": "src/main/java/com/acme/Cap1.java",
+                    "specPath": ".vericode/specs/Cap1.yaml",
+                    "harnessPath": ".vericode/harnesses/Cap1Check.java",
+                },
+                "OtherCap": {
+                    "targetClassFile": "src/main/java/com/acme/OtherCap.java",
+                },
+            }
+        })
+        p = self._run_hook(["--host", "claude", "on-prompt"], {
+            "cwd": self.ws,
+            "prompt": "unlock",
+        })
+        self.assertEqual(p.returncode, 0)
+        st = self._read_json("state.json")
+        self.assertEqual(st["phase"], "SPEC_DRAFT")
+        self.assertEqual(st["attempt"], 0)
+        self.assertEqual(st["idleEditedLines"], 0)
+        self.assertEqual(st["lockedPaths"], [])
+        self.assertIsNone(st["awaitingReason"])
+        self.assertFalse(st["continuationActive"])
+        locks = self._read_json("locks.json")
+        self.assertNotIn("Cap1", locks["capsules"])
+        self.assertIn("OtherCap", locks["capsules"])
+
     def test_idle_vericode_shell_protection_and_fd_duplication_allowed(self):
         # IDLE with empty locks still blocks .vericode/ shell mutation
         for cmd in (

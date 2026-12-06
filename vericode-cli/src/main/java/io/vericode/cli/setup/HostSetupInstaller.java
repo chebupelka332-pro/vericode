@@ -22,6 +22,7 @@ public final class HostSetupInstaller {
 
     private static final ObjectMapper JSON = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
     private static final String HOOK_MARKER = "vericode-hook";
+    private static final String PRE_TOOL_MATCHER = "Edit|Write|MultiEdit|Bash|NotebookEdit|apply_patch";
 
     private final Path bundleDir;
 
@@ -143,15 +144,22 @@ public final class HostSetupInstaller {
         server.put("enabled", true);
 
         String pluginPath = bundleDir.resolve("index.js").toString();
-        ArrayNode plugins = root.get("plugin") instanceof ArrayNode a ? a : root.putArray("plugin");
-        boolean present = false;
-        for (JsonNode p : plugins) {
-            if (p.asText().equals(pluginPath)) {
-                present = true;
+        JsonNode existingPlugin = root.get("plugin");
+        if (existingPlugin != null && existingPlugin.isObject()) {
+            ((ObjectNode) existingPlugin).putObject("vericode").put("enabled", true);
+        } else {
+            ArrayNode plugins = existingPlugin != null && existingPlugin.isArray()
+                    ? (ArrayNode) existingPlugin
+                    : root.putArray("plugin");
+            boolean present = false;
+            for (JsonNode p : plugins) {
+                if (p.asText().equals(pluginPath)) {
+                    present = true;
+                }
             }
-        }
-        if (!present) {
-            plugins.add(pluginPath);
+            if (!present) {
+                plugins.add(pluginPath);
+            }
         }
         write(file, root);
         actions.add("opencode: MCP server and plugin -> " + file);
@@ -187,7 +195,7 @@ public final class HostSetupInstaller {
 
     private void mergeHooks(ObjectNode root, String host) {
         ObjectNode hooks = object(root, "hooks");
-        upsertHook(hooks, "PreToolUse", nestedHook(host, "pre-tool", "*"));
+        upsertHook(hooks, "PreToolUse", nestedHook(host, "pre-tool", PRE_TOOL_MATCHER));
         upsertHook(hooks, "Stop", nestedHook(host, "on-stop", null));
         upsertHook(hooks, "UserPromptSubmit", nestedHook(host, "on-prompt", null));
     }
@@ -229,36 +237,52 @@ public final class HostSetupInstaller {
         List<String> kept = new ArrayList<>();
         boolean skipping = false;
         boolean featuresSeen = false;
+        boolean inFeatures = false;
         boolean hooksFlagSeen = false;
         for (String line : existing.split("\\R", -1)) {
             String trimmed = line.strip();
             if (trimmed.startsWith("[")) {
+                if (inFeatures && !hooksFlagSeen) {
+                    appendUnderSection(kept, "hooks = true");
+                    hooksFlagSeen = true;
+                }
                 skipping = trimmed.equals("[mcp_servers.vericode]") || trimmed.startsWith("[mcp_servers.vericode.");
+                inFeatures = trimmed.equals("[features]");
+                if (inFeatures) {
+                    featuresSeen = true;
+                }
             }
             if (skipping) {
                 continue;
             }
-            if (trimmed.equals("[features]")) {
-                featuresSeen = true;
-            }
-            if (trimmed.startsWith("codex_hooks")) {
+            if (inFeatures && trimmed.matches("^hooks\\s*=.*")) {
                 hooksFlagSeen = true;
+                kept.add("hooks = true");
+                continue;
             }
             kept.add(line);
         }
-        String body = String.join("\n", kept).stripTrailing();
-        if (featuresSeen && !hooksFlagSeen) {
-            body = body.replaceFirst("(?m)^\\[features\\][ \\t]*$", "[features]\ncodex_hooks = true");
+        if (inFeatures && !hooksFlagSeen) {
+            appendUnderSection(kept, "hooks = true");
         }
+        String body = String.join("\n", kept).stripTrailing();
         StringBuilder out = new StringBuilder(body);
         if (!body.isEmpty()) {
             out.append("\n\n");
         }
         out.append(block);
         if (!featuresSeen) {
-            out.append("\n[features]\ncodex_hooks = true\n");
+            out.append("\n[features]\nhooks = true\n");
         }
         return out.toString();
+    }
+
+    private static void appendUnderSection(List<String> lines, String entry) {
+        int insertAt = lines.size();
+        while (insertAt > 0 && lines.get(insertAt - 1).isBlank()) {
+            insertAt--;
+        }
+        lines.add(insertAt, entry);
     }
 
     private static String tomlString(String value) {

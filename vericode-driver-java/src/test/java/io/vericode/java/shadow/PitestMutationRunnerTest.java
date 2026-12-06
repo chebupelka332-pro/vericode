@@ -13,6 +13,7 @@ import io.vericode.spi.model.VerificationModels.ViolationItem;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -95,5 +96,27 @@ class PitestMutationRunnerTest {
         assertThat(result.passed()).isFalse();
         assertThat(result.mutantsTotal()).isZero();
         assertThat(result.violations()).extracting(ViolationItem::ruleId).contains("MUTATION_GATE");
+    }
+
+    @Test
+    void deduplicateClasspathOrdersShadowThenSelfThenTargetClasspath() throws IOException {
+        Path shadowDir = Files.createDirectories(root.resolve("shadow-classes"));
+        Path selfJar = Files.createFile(root.resolve("vericode-all.jar"));
+        Path oldJunitJar = Files.createFile(root.resolve("junit-platform-commons-1.8.2.jar"));
+        Path targetClasses = Files.createDirectories(root.resolve("target-classes"));
+        String selfCp = selfJar + File.pathSeparator + root.resolve("missing.jar");
+
+        List<Path> ordered = PitestMutationRunner.deduplicateClasspath(
+                shadowDir,
+                selfCp,
+                List.of(oldJunitJar, selfJar, targetClasses, shadowDir)
+        );
+
+        assertThat(ordered).containsExactly(
+                shadowDir.toAbsolutePath().normalize(),
+                selfJar.toAbsolutePath().normalize(),
+                oldJunitJar.toAbsolutePath().normalize(),
+                targetClasses.toAbsolutePath().normalize()
+        );
     }
 }

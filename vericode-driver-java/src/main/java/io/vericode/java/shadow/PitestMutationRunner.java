@@ -372,12 +372,28 @@ public class PitestMutationRunner {
         return DEFAULT_THRESHOLD;
     }
 
-    private static List<Path> deduplicateClasspath(Path shadowClassesDir, List<Path> fullClasspath) {
+    static List<Path> deduplicateClasspath(Path shadowClassesDir, List<Path> fullClasspath) {
+        return deduplicateClasspath(shadowClassesDir, System.getProperty("java.class.path", ""), fullClasspath);
+    }
+
+    static List<Path> deduplicateClasspath(Path shadowClassesDir, String selfClassPath, List<Path> fullClasspath) {
         Set<Path> entries = new LinkedHashSet<>();
         entries.add(shadowClassesDir.toAbsolutePath().normalize());
-        for (Path entry : fullClasspath) {
-            if (entry != null && Files.exists(entry)) {
-                entries.add(entry.toAbsolutePath().normalize());
+        if (selfClassPath != null && !selfClassPath.isBlank()) {
+            for (String raw : selfClassPath.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+                if (!raw.isBlank()) {
+                    Path entry = Path.of(raw.trim());
+                    if (Files.exists(entry)) {
+                        entries.add(entry.toAbsolutePath().normalize());
+                    }
+                }
+            }
+        }
+        if (fullClasspath != null) {
+            for (Path entry : fullClasspath) {
+                if (entry != null && Files.exists(entry)) {
+                    entries.add(entry.toAbsolutePath().normalize());
+                }
             }
         }
         return List.copyOf(entries);
@@ -404,6 +420,7 @@ public class PitestMutationRunner {
                     .redirectOutput(logFile.toFile())
                     .start();
             if (!process.waitFor(timeoutSec, TimeUnit.SECONDS)) {
+                process.descendants().forEach(ProcessHandle::destroyForcibly);
                 process.destroyForcibly();
                 process.waitFor(5, TimeUnit.SECONDS);
                 String output = Files.readString(logFile, StandardCharsets.UTF_8);

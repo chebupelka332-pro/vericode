@@ -17,6 +17,11 @@ hs_err_pid*
 .vericode/
 .agents/worktrees/
 
+# Python & test caches
+__pycache__/
+*.pyc
+.jqwik-database
+
 # IDE & OS files
 .idea/
 *.iml

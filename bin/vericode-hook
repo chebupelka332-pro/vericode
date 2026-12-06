@@ -595,7 +595,17 @@ def handle_on_prompt(host, payload, vericode_dir):
     if state.get("phase") == "AWAITING_HUMAN" and isinstance(user_text, str) and _unlock_re().search(user_text):
         state["phase"] = "SPEC_DRAFT"
         state["attempt"] = 0
+        state["idleEditedLines"] = 0
+        state["lockedPaths"] = []
         state["awaitingReason"] = None
+        active_id = state.get("activeCapsuleId")
+        if active_id:
+            locks_path = os.path.join(vericode_dir, "locks.json")
+            locks = load_json(locks_path, {})
+            capsules = locks.get("capsules")
+            if isinstance(capsules, dict) and active_id in capsules:
+                del capsules[active_id]
+                save_json_atomic(locks_path, locks)
         changed = True
         msg = "Vericode unlocked: phase transitioned from AWAITING_HUMAN to SPEC_DRAFT."
 

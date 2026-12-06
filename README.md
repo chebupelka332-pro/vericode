@@ -43,7 +43,7 @@ flowchart TD
 ### 1. Install from Release Bundle (or Source)
 
 ```bash
-curl -fsSL https://github.com/chebupelka332-pro/vericode/releases/latest/download/vericode-plugin-bundle.tar.gz \
+mkdir -p ~/.local/share/vericode && curl -fsSL https://github.com/chebupelka332-pro/vericode/releases/latest/download/vericode-plugin-bundle.tar.gz \
   | tar -xz -C ~/.local/share/vericode
 export PATH="$HOME/.local/share/vericode/bin:$PATH"
 ```
