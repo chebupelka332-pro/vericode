@@ -29,6 +29,8 @@ import java.util.stream.Stream;
 
 public class ShadowJavaCompiler {
 
+    static final Object EXECUTION_LOCK = new Object();
+
     private final BuildClasspathResolver classpathResolver;
 
     public ShadowJavaCompiler() {

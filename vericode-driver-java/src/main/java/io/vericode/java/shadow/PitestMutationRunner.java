@@ -31,7 +31,7 @@ import java.util.concurrent.TimeUnit;
 public class PitestMutationRunner {
 
     private static final double DEFAULT_THRESHOLD = 0.85;
-    private static final long PITEST_TIMEOUT_SECONDS = 120;
+    private static final long DEFAULT_PITEST_TIMEOUT_SECONDS = 120;
     private static final Set<String> RETURN_VAL_MUTATORS = Set.of(
             "EmptyObjectReturnValsMutator",
             "NullReturnValsMutator",
@@ -41,14 +41,20 @@ public class PitestMutationRunner {
 
     private final ShadowJavaCompiler compiler;
     private final BuildClasspathResolver classpathResolver;
+    private final long timeoutSeconds;
 
     public PitestMutationRunner() {
-        this(new ShadowJavaCompiler(), new BuildClasspathResolver());
+        this(new ShadowJavaCompiler(), new BuildClasspathResolver(), DEFAULT_PITEST_TIMEOUT_SECONDS);
     }
 
     public PitestMutationRunner(ShadowJavaCompiler compiler, BuildClasspathResolver classpathResolver) {
+        this(compiler, classpathResolver, DEFAULT_PITEST_TIMEOUT_SECONDS);
+    }
+
+    PitestMutationRunner(ShadowJavaCompiler compiler, BuildClasspathResolver classpathResolver, long timeoutSeconds) {
         this.compiler = compiler;
         this.classpathResolver = classpathResolver;
+        this.timeoutSeconds = timeoutSeconds;
     }
 
     public record MutationResult(
@@ -104,7 +110,7 @@ public class PitestMutationRunner {
         List<String> command = buildCommand(root, config, verifyConfig, spec.targetClass(), bridgeFqn,
                 shadowClassesDir, cpFile, argFile, reportDir);
 
-        ProcessOutcome outcome = executeProcess(root, command);
+        ProcessOutcome outcome = executeProcess(root, command, timeoutSeconds);
         if (outcome.exitCode != 0) {
             return new MutationResult(false, 0, 0, List.of(new ViolationItem(
                     "MUTATION_GATE",
@@ -117,10 +123,17 @@ public class PitestMutationRunner {
         }
 
         if (!Files.isRegularFile(mutationsXml)) {
-            return new MutationResult(true, 0, 0, List.of());
+            return new MutationResult(false, 0, 0, List.of(new ViolationItem(
+                    "MUTATION_GATE",
+                    "PITest did not generate mutations.xml report",
+                    targetRel,
+                    1,
+                    Map.of("reportDir", reportDir.toString()),
+                    summarizeOutput(outcome.output)
+            )));
         }
 
-        return evaluateMutationsXml(mutationsXml, targetFile, targetRel, spec, config, verifyConfig);
+        return evaluateMutationsXml(mutationsXml, targetFile, targetRel, spec, config, verifyConfig, outcome.output);
     }
 
     private String compilePitBridge(
@@ -241,7 +254,8 @@ public class PitestMutationRunner {
             String targetRel,
             PassportSpec spec,
             VericodeConfig config,
-            VerificationConfig verifyConfig
+            VerificationConfig verifyConfig,
+            String processOutput
     ) {
         List<String> sourceLines = readLinesQuietly(targetFile);
         int total = 0;
@@ -307,9 +321,21 @@ public class PitestMutationRunner {
             )));
         }
 
+        if (total == 0) {
+            return new MutationResult(false, 0, 0, List.of(new ViolationItem(
+                    "MUTATION_GATE",
+                    "PITest generated 0 mutants for " + spec.targetClass(),
+                    targetRel,
+                    1,
+                    Map.of("mutantsTotal", 0),
+                    "Ensure targetClass contains executable bytecode and PitBridge discovered tests. "
+                            + summarizeOutput(processOutput)
+            )));
+        }
+
         double threshold = resolveThreshold(config, verifyConfig);
-        double killRatio = total > 0 ? (double) killed / total : 1.0;
-        boolean passed = (total == 0 || killRatio >= threshold) && !hasForbiddenReturnSurvivor;
+        double killRatio = (double) killed / total;
+        boolean passed = killRatio >= threshold && !hasForbiddenReturnSurvivor;
         if (passed) {
             return new MutationResult(true, total, killed, List.of());
         }
@@ -325,16 +351,15 @@ public class PitestMutationRunner {
         if (!line.contains("return")) {
             return false;
         }
-        String lower = line.toLowerCase();
-        if (lower.contains("err") || lower.contains("fail") || lower.contains("reject")
-                || lower.contains("invalid") || lower.contains("return false") || lower.contains("empty")) {
-            return true;
-        }
         if (spec != null && spec.signature() != null && spec.signature().errors() != null) {
             String errSimple = simpleName(spec.signature().errors());
-            return !errSimple.isBlank() && line.contains(errSimple);
+            if (!errSimple.isBlank() && line.matches(".*\\b" + java.util.regex.Pattern.quote(errSimple) + "\\b.*")) {
+                return true;
+            }
         }
-        return false;
+        return line.matches(".*\\b(Err|Error|Failure|Reject|Invalid)\\b.*")
+                || line.matches(".*\\.(err|fail|failure|reject)\\s*\\(.*")
+                || line.matches(".*\\breturn\\s+false\\s*;.*");
     }
 
     private static double resolveThreshold(VericodeConfig config, VerificationConfig verifyConfig) {
@@ -369,24 +394,35 @@ public class PitestMutationRunner {
         Files.writeString(argFile, "-cp\n\"" + escaped + "\"\n", StandardCharsets.UTF_8);
     }
 
-    private static ProcessOutcome executeProcess(Path root, List<String> command) {
+    static ProcessOutcome executeProcess(Path root, List<String> command, long timeoutSec) {
+        Path logFile = null;
         try {
+            logFile = Files.createTempFile("vericode-pitest-", ".log");
             Process process = new ProcessBuilder(command)
                     .directory(root.toFile())
                     .redirectErrorStream(true)
+                    .redirectOutput(logFile.toFile())
                     .start();
-            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            if (!process.waitFor(PITEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+            if (!process.waitFor(timeoutSec, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
                 process.waitFor(5, TimeUnit.SECONDS);
-                return new ProcessOutcome(-1, "PITest timed out after " + PITEST_TIMEOUT_SECONDS + "s\n" + output);
+                String output = Files.readString(logFile, StandardCharsets.UTF_8);
+                return new ProcessOutcome(-1, "PITest timed out after " + timeoutSec + "s\n" + output);
             }
+            String output = Files.readString(logFile, StandardCharsets.UTF_8);
             return new ProcessOutcome(process.exitValue(), output);
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to execute PITest subprocess", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return new ProcessOutcome(-1, "PITest execution interrupted");
+        } finally {
+            if (logFile != null) {
+                try {
+                    Files.deleteIfExists(logFile);
+                } catch (IOException ignored) {
+                }
+            }
         }
     }
 
@@ -442,6 +478,6 @@ public class PitestMutationRunner {
         return String.join("\n", List.of(lines).subList(start, lines.length));
     }
 
-    private record ProcessOutcome(int exitCode, String output) {
+    record ProcessOutcome(int exitCode, String output) {
     }
 }

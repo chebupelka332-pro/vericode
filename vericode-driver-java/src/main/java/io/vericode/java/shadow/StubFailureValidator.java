@@ -151,63 +151,65 @@ public class StubFailureValidator {
         }
 
         ClassLoader parentLoader = StubFailureValidator.class.getClassLoader();
-        ClassLoader previousTccl = Thread.currentThread().getContextClassLoader();
-        PrintStream previousOut = System.out;
         Path dbPath = root.resolve(".vericode").resolve("cache").resolve("jqwik-database-stub").toAbsolutePath().normalize();
 
-        try (URLClassLoader stubLoader = new URLClassLoader(urls.toArray(URL[]::new), parentLoader)) {
-            Thread.currentThread().setContextClassLoader(stubLoader);
-            System.setOut(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+        synchronized (ShadowJavaCompiler.EXECUTION_LOCK) {
+            ClassLoader previousTccl = Thread.currentThread().getContextClassLoader();
+            PrintStream previousOut = System.out;
+            try (URLClassLoader stubLoader = new URLClassLoader(urls.toArray(URL[]::new), parentLoader)) {
+                Thread.currentThread().setContextClassLoader(stubLoader);
+                System.setOut(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
 
-            Class<?> checkClass = Class.forName(checkFqn, true, stubLoader);
-            SummaryGeneratingListener summaryListener = new SummaryGeneratingListener();
-            LauncherDiscoveryRequest request = LauncherDiscoveryRequestBuilder.request()
-                    .selectors(DiscoverySelectors.selectClass(checkClass))
-                    .configurationParameter("jqwik.tries.default", "10")
-                    .configurationParameter("jqwik.reporting.usejunitplatform", "true")
-                    .configurationParameter("jqwik.database", dbPath.toString())
-                    .build();
-            Launcher launcher = LauncherFactory.create();
-            launcher.execute(request, summaryListener);
+                Class<?> checkClass = Class.forName(checkFqn, true, stubLoader);
+                SummaryGeneratingListener summaryListener = new SummaryGeneratingListener();
+                LauncherDiscoveryRequest request = LauncherDiscoveryRequestBuilder.request()
+                        .selectors(DiscoverySelectors.selectClass(checkClass))
+                        .configurationParameter("jqwik.tries.default", "10")
+                        .configurationParameter("jqwik.reporting.usejunitplatform", "true")
+                        .configurationParameter("jqwik.database", dbPath.toString())
+                        .build();
+                Launcher launcher = LauncherFactory.create();
+                launcher.execute(request, summaryListener);
 
-            long found = summaryListener.getSummary().getTestsFoundCount();
-            long failed = summaryListener.getSummary().getTotalFailureCount();
-            if (found == 0) {
+                long found = summaryListener.getSummary().getTestsFoundCount();
+                long failed = summaryListener.getSummary().getTotalFailureCount();
+                if (found == 0) {
+                    return List.of(new ViolationItem(
+                            "STUB_FAILURE_GATE",
+                            "Harness produced zero executable checks",
+                            checkRel,
+                            1,
+                            Map.of(),
+                            "Add @Property or @Test methods annotated with @ChecksRule(\"R...\")."
+                    ));
+                }
+                if (failed == 0) {
+                    String modeDesc = throwingMode ? "throwing UnsupportedOperationException stub" : "trivial default-return stub";
+                    return List.of(new ViolationItem(
+                            "STUB_FAILURE_GATE",
+                            "Harness passed against a degenerate " + modeDesc,
+                            checkRel,
+                            1,
+                            Map.of("testsFound", found, "failures", failed, "stubMode", throwingMode ? "throwing" : "default"),
+                            "Your Check harness must assert actual contract behavior so it fails when targetClass is unimplemented."
+                    ));
+                }
+                return List.of();
+            } catch (ClassNotFoundException | LinkageError e) {
                 return List.of(new ViolationItem(
                         "STUB_FAILURE_GATE",
-                        "Harness produced zero executable checks",
+                        "Failed to load compiled check class: " + checkFqn,
                         checkRel,
                         1,
-                        Map.of(),
-                        "Add @Property or @Test methods annotated with @ChecksRule(\"R...\")."
+                        Map.of("errorType", e.getClass().getSimpleName()),
+                        e.getMessage() != null ? e.getMessage() : e.toString()
                 ));
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed to close stub classloader", e);
+            } finally {
+                System.setOut(previousOut);
+                Thread.currentThread().setContextClassLoader(previousTccl);
             }
-            if (failed == 0) {
-                String modeDesc = throwingMode ? "throwing UnsupportedOperationException stub" : "trivial default-return stub";
-                return List.of(new ViolationItem(
-                        "STUB_FAILURE_GATE",
-                        "Harness passed against a degenerate " + modeDesc,
-                        checkRel,
-                        1,
-                        Map.of("testsFound", found, "failures", failed, "stubMode", throwingMode ? "throwing" : "default"),
-                        "Your Check harness must assert actual contract behavior so it fails when targetClass is unimplemented."
-                ));
-            }
-            return List.of();
-        } catch (ClassNotFoundException e) {
-            return List.of(new ViolationItem(
-                    "STUB_FAILURE_GATE",
-                    "Failed to load compiled check class: " + checkFqn,
-                    checkRel,
-                    1,
-                    Map.of(),
-                    e.getMessage()
-            ));
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed to close stub classloader", e);
-        } finally {
-            System.setOut(previousOut);
-            Thread.currentThread().setContextClassLoader(previousTccl);
         }
     }
 

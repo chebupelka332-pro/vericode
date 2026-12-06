@@ -727,4 +727,64 @@ class JavaLanguageDriverTest {
             assertThat(v.minimalCounterexample()).containsEntry("mutator", "NullReturnValsMutator");
         });
     }
+
+    @Test
+    void linkageErrorInCheckStaticInitializerProducesStructuredViolation() throws IOException {
+        scaffoldDomainTypes();
+        writeCapsuleStub();
+        Path checkFile = write(".vericode/harnesses/RefundOrderCheck.java", """
+                package com.acme.billing;
+                import io.vericode.spi.ChecksRule;
+                import net.jqwik.api.Property;
+                import static org.junit.jupiter.api.Assertions.assertEquals;
+                public class RefundOrderCheck {
+                    static {
+                        if (Boolean.parseBoolean("true")) {
+                            throw new IllegalStateException("broken static init");
+                        }
+                    }
+                    @Property(tries = 5)
+                    @ChecksRule("R1")
+                    void checkR1() {
+                        assertEquals(1, 1);
+                    }
+                    @Property(tries = 5)
+                    @ChecksRule("R2")
+                    void checkR2() {
+                        assertEquals(1, 1);
+                    }
+                }
+                """);
+
+        SpecValidationResult specRes = driver.validateAndCompileSpec(
+                root, VericodeConfig.defaults(), refundSpec(), checkFile);
+        assertThat(specRes.status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(specRes.failedGate()).isEqualTo(VerifyGate.STUB_FAILURE_GATE);
+        assertThat(specRes.violations()).anySatisfy(v ->
+                assertThat(v.minimalCounterexample()).containsKey("errorType"));
+
+        write("src/main/java/com/acme/billing/RefundOrderCapsule.java", """
+                package com.acme.billing;
+                public final class RefundOrderCapsule {
+                    private final OrderPort orderPort;
+                    public RefundOrderCapsule(OrderPort orderPort) {
+                        this.orderPort = orderPort;
+                    }
+                    public Result execute(RefundCommand cmd) {
+                        return new Result.Err(RefundError.INVALID_AMOUNT);
+                    }
+                }
+                """);
+        VerificationReport verifyRes = driver.runVerification(
+                root,
+                VericodeConfig.defaults(),
+                refundSpec(),
+                checkFile,
+                new VerificationConfig(List.of("src/main/java"), "src/test/java", 10, 0.85, false, false)
+        );
+        assertThat(verifyRes.status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(verifyRes.failedGate()).isEqualTo(VerifyGate.CONTRACT_PBT);
+        assertThat(verifyRes.violations()).anySatisfy(v ->
+                assertThat(v.minimalCounterexample()).containsKey("errorType"));
+    }
 }

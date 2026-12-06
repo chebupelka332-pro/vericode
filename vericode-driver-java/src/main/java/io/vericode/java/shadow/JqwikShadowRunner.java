@@ -97,60 +97,62 @@ public class JqwikShadowRunner {
         }
 
         ClassLoader parentLoader = JqwikShadowRunner.class.getClassLoader();
-        ClassLoader previousTccl = Thread.currentThread().getContextClassLoader();
-        PrintStream previousOut = System.out;
         Path dbPath = root.resolve(".vericode").resolve("cache").resolve("jqwik-database").toAbsolutePath().normalize();
 
-        try (URLClassLoader shadowLoader = new URLClassLoader(urls.toArray(URL[]::new), parentLoader)) {
-            Thread.currentThread().setContextClassLoader(shadowLoader);
-            System.setOut(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+        synchronized (ShadowJavaCompiler.EXECUTION_LOCK) {
+            ClassLoader previousTccl = Thread.currentThread().getContextClassLoader();
+            PrintStream previousOut = System.out;
+            try (URLClassLoader shadowLoader = new URLClassLoader(urls.toArray(URL[]::new), parentLoader)) {
+                Thread.currentThread().setContextClassLoader(shadowLoader);
+                System.setOut(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
 
-            Class<?> checkClass = Class.forName(checkFqn, true, shadowLoader);
-            ContractCaptureListener listener = new ContractCaptureListener(spec, checkClass, targetRel, tries);
+                Class<?> checkClass = Class.forName(checkFqn, true, shadowLoader);
+                ContractCaptureListener listener = new ContractCaptureListener(spec, checkClass, targetRel, tries);
 
-            LauncherDiscoveryRequest request = LauncherDiscoveryRequestBuilder.request()
-                    .selectors(DiscoverySelectors.selectClass(checkClass))
-                    .configurationParameter("jqwik.reporting.usejunitplatform", "true")
-                    .configurationParameter("jqwik.tries.default", String.valueOf(tries))
-                    .configurationParameter("jqwik.database", dbPath.toString())
-                    .build();
-            Launcher launcher = LauncherFactory.create();
-            launcher.execute(request, listener);
+                LauncherDiscoveryRequest request = LauncherDiscoveryRequestBuilder.request()
+                        .selectors(DiscoverySelectors.selectClass(checkClass))
+                        .configurationParameter("jqwik.reporting.usejunitplatform", "true")
+                        .configurationParameter("jqwik.tries.default", String.valueOf(tries))
+                        .configurationParameter("jqwik.database", dbPath.toString())
+                        .build();
+                Launcher launcher = LauncherFactory.create();
+                launcher.execute(request, listener);
 
-            if (listener.examplesPassed == 0 && listener.propertiesPassed == 0 && listener.violations.isEmpty()) {
+                if (listener.examplesPassed == 0 && listener.propertiesPassed == 0 && listener.violations.isEmpty()) {
+                    return new JqwikResult(false, 0, 0, 0, List.of(new ViolationItem(
+                            "CONTRACT_PBT",
+                            "No contract checks were executed",
+                            checkRel,
+                            1,
+                            Map.of(),
+                            "Ensure " + checkFqn + " contains @Property or @Test methods."
+                    )), checkFqn);
+                }
+
+                boolean passed = listener.violations.isEmpty();
+                return new JqwikResult(
+                        passed,
+                        listener.examplesPassed,
+                        listener.propertiesPassed,
+                        listener.pbtTriesRun,
+                        List.copyOf(listener.violations),
+                        checkFqn
+                );
+            } catch (ClassNotFoundException | LinkageError e) {
                 return new JqwikResult(false, 0, 0, 0, List.of(new ViolationItem(
                         "CONTRACT_PBT",
-                        "No contract checks were executed",
+                        "Failed to load check class: " + checkFqn,
                         checkRel,
                         1,
-                        Map.of(),
-                        "Ensure " + checkFqn + " contains @Property or @Test methods."
+                        Map.of("errorType", e.getClass().getSimpleName()),
+                        e.getMessage() != null ? e.getMessage() : e.toString()
                 )), checkFqn);
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed to close shadow classloader", e);
+            } finally {
+                System.setOut(previousOut);
+                Thread.currentThread().setContextClassLoader(previousTccl);
             }
-
-            boolean passed = listener.violations.isEmpty();
-            return new JqwikResult(
-                    passed,
-                    listener.examplesPassed,
-                    listener.propertiesPassed,
-                    listener.pbtTriesRun,
-                    List.copyOf(listener.violations),
-                    checkFqn
-            );
-        } catch (ClassNotFoundException e) {
-            return new JqwikResult(false, 0, 0, 0, List.of(new ViolationItem(
-                    "CONTRACT_PBT",
-                    "Failed to load check class: " + checkFqn,
-                    checkRel,
-                    1,
-                    Map.of(),
-                    e.getMessage()
-            )), checkFqn);
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed to close shadow classloader", e);
-        } finally {
-            System.setOut(previousOut);
-            Thread.currentThread().setContextClassLoader(previousTccl);
         }
     }
 

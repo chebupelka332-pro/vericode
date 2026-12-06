@@ -159,71 +159,74 @@ public class FastHostTestRunner {
         }
 
         ClassLoader parentLoader = FastHostTestRunner.class.getClassLoader();
-        ClassLoader previousTccl = Thread.currentThread().getContextClassLoader();
-        PrintStream previousOut = System.out;
         Path dbPath = root.resolve(".vericode").resolve("cache").resolve("jqwik-database-host").toAbsolutePath().normalize();
 
-        try (URLClassLoader hostLoader = new URLClassLoader(urls.toArray(URL[]::new), parentLoader)) {
-            Thread.currentThread().setContextClassLoader(hostLoader);
-            System.setOut(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
+        synchronized (ShadowJavaCompiler.EXECUTION_LOCK) {
+            ClassLoader previousTccl = Thread.currentThread().getContextClassLoader();
+            PrintStream previousOut = System.out;
+            try (URLClassLoader hostLoader = new URLClassLoader(urls.toArray(URL[]::new), parentLoader)) {
+                Thread.currentThread().setContextClassLoader(hostLoader);
+                System.setOut(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
 
-            List<DiscoverySelector> selectors = new ArrayList<>();
-            for (TestCandidate candidate : candidates) {
-                Class<?> testClass = Class.forName(candidate.fqn(), true, hostLoader);
-                if (hasHeavyRuntimeAnnotation(testClass)) {
-                    continue;
+                List<DiscoverySelector> selectors = new ArrayList<>();
+                for (TestCandidate candidate : candidates) {
+                    Class<?> testClass = Class.forName(candidate.fqn(), true, hostLoader);
+                    if (hasHeavyRuntimeAnnotation(testClass)) {
+                        continue;
+                    }
+                    selectors.add(DiscoverySelectors.selectClass(testClass));
                 }
-                selectors.add(DiscoverySelectors.selectClass(testClass));
-            }
 
-            if (selectors.isEmpty()) {
-                return new WiringReport(VerifyStatus.PASSED, null, 0, List.copyOf(exportedFiles), List.of(), null);
-            }
+                if (selectors.isEmpty()) {
+                    return new WiringReport(VerifyStatus.PASSED, null, 0, List.copyOf(exportedFiles), List.of(), null);
+                }
 
-            SummaryGeneratingListener listener = new SummaryGeneratingListener();
-            LauncherDiscoveryRequest request = LauncherDiscoveryRequestBuilder.request()
-                    .selectors(selectors)
-                    .configurationParameter("jqwik.database", dbPath.toString())
-                    .build();
-            Launcher launcher = LauncherFactory.create();
-            launcher.execute(request, listener);
+                SummaryGeneratingListener listener = new SummaryGeneratingListener();
+                LauncherDiscoveryRequest request = LauncherDiscoveryRequestBuilder.request()
+                        .selectors(selectors)
+                        .configurationParameter("jqwik.database", dbPath.toString())
+                        .build();
+                Launcher launcher = LauncherFactory.create();
+                launcher.execute(request, listener);
 
-            var summary = listener.getSummary();
-            int testsRun = (int) (summary.getTestsSucceededCount() + summary.getTestsFailedCount());
-            if (summary.getTotalFailureCount() > 0) {
-                List<ViolationItem> violations = toFailureViolations(root, summary.getFailures());
+                var summary = listener.getSummary();
+                int testsRun = (int) (summary.getTestsSucceededCount() + summary.getTestsFailedCount());
+                if (summary.getTotalFailureCount() > 0) {
+                    List<ViolationItem> violations = toFailureViolations(root, summary.getFailures());
+                    return new WiringReport(
+                            VerifyStatus.FAILED,
+                            VerifyGate.WIRING_CHECK,
+                            testsRun,
+                            List.copyOf(exportedFiles),
+                            violations,
+                            null
+                    );
+                }
+                return new WiringReport(
+                        VerifyStatus.PASSED,
+                        null,
+                        testsRun,
+                        List.copyOf(exportedFiles),
+                        List.of(),
+                        null
+                );
+            } catch (ClassNotFoundException | LinkageError e) {
                 return new WiringReport(
                         VerifyStatus.FAILED,
                         VerifyGate.WIRING_CHECK,
-                        testsRun,
+                        0,
                         List.copyOf(exportedFiles),
-                        violations,
+                        List.of(new ViolationItem("HOST_TEST_FAILED", "Failed to load host test class", ".", 1,
+                                Map.of("errorType", e.getClass().getSimpleName()),
+                                e.getMessage() != null ? e.getMessage() : e.toString())),
                         null
                 );
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed to close host classloader", e);
+            } finally {
+                System.setOut(previousOut);
+                Thread.currentThread().setContextClassLoader(previousTccl);
             }
-            return new WiringReport(
-                    VerifyStatus.PASSED,
-                    null,
-                    testsRun,
-                    List.copyOf(exportedFiles),
-                    List.of(),
-                    null
-            );
-        } catch (ClassNotFoundException e) {
-            return new WiringReport(
-                    VerifyStatus.FAILED,
-                    VerifyGate.WIRING_CHECK,
-                    0,
-                    List.copyOf(exportedFiles),
-                    List.of(new ViolationItem("HOST_TEST_FAILED", "Failed to load host test class", ".", 1,
-                            Map.of(), e.getMessage())),
-                    null
-            );
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed to close host classloader", e);
-        } finally {
-            System.setOut(previousOut);
-            Thread.currentThread().setContextClassLoader(previousTccl);
         }
     }
 
