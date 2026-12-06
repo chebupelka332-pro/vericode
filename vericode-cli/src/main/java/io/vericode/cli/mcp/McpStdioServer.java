@@ -51,15 +51,19 @@ public final class McpStdioServer {
             String body;
             boolean framed = false;
             if (text.toLowerCase().startsWith(CONTENT_LENGTH)) {
-                int length = Integer.parseInt(text.substring(CONTENT_LENGTH.length()).strip());
-                while (true) {
-                    byte[] header = readLine();
-                    if (header == null) {
-                        return;
-                    }
-                    if (new String(header, StandardCharsets.UTF_8).strip().isEmpty()) {
-                        break;
-                    }
+                int length;
+                try {
+                    length = Integer.parseInt(text.substring(CONTENT_LENGTH.length()).strip());
+                } catch (NumberFormatException e) {
+                    length = -1;
+                }
+                if (length < 0) {
+                    skipHeaders();
+                    write(error(null, -32700, "Parse error: invalid Content-Length"), true);
+                    continue;
+                }
+                if (!skipHeaders()) {
+                    return;
                 }
                 byte[] payload = in.readNBytes(length);
                 if (payload.length < length) {
@@ -288,6 +292,18 @@ public final class McpStdioServer {
                 out.write('\n');
             }
             out.flush();
+        }
+    }
+
+    private boolean skipHeaders() throws IOException {
+        while (true) {
+            byte[] header = readLine();
+            if (header == null) {
+                return false;
+            }
+            if (new String(header, StandardCharsets.UTF_8).strip().isEmpty()) {
+                return true;
+            }
         }
     }
 

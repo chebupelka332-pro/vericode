@@ -98,6 +98,8 @@ class HostSetupInstallerTest {
         JsonNode mcp = JSON.readTree(target.resolve("mcp_config.json").toFile());
         assertEquals(bundle.resolve("bin/vericode").toString(), mcp.at("/mcpServers/vericode/command").asText());
         JsonNode hooks = JSON.readTree(target.resolve("hooks.json").toFile());
+        assertTrue(hooks.at("/hooks/Stop/0/command").asText().endsWith("--host agy on-stop"));
+        assertTrue(hooks.at("/hooks/PreInvocation/0/command").asText().endsWith("--host agy on-prompt"));
         assertTrue(hooks.at("/hooks/PreToolUse/0/hooks/0/command").asText().startsWith(bundle.resolve("bin/vericode-hook").toString()));
     }
 
@@ -108,5 +110,15 @@ class HostSetupInstallerTest {
         assertTrue(Files.isRegularFile(home.resolve(".codex/config.toml")));
         assertTrue(Files.isRegularFile(home.resolve(".config/opencode/opencode.json")));
         assertTrue(Files.isDirectory(home.resolve(".gemini/config/plugins/vericode")));
+    }
+
+    @Test
+    void hookPathWithSpacesIsQuoted() throws Exception {
+        Path spaced = tmp.resolve("my bundle");
+        Files.createDirectories(spaced.resolve("bin"));
+        Files.writeString(spaced.resolve("bin/vericode"), "#!/bin/sh\n");
+        new HostSetupInstaller(spaced).install("claude", home, null);
+        JsonNode settings = JSON.readTree(home.resolve(".claude/settings.json").toFile());
+        assertTrue(settings.at("/hooks/Stop/0/hooks/0/command").asText().startsWith("'" + spaced.resolve("bin/vericode-hook")));
     }
 }

@@ -82,6 +82,14 @@ public final class VericodeCli implements Runnable {
         return (option != null ? option : Path.of("")).toAbsolutePath().normalize();
     }
 
+    static int verifyExitCode(Map<String, VerificationReport> reports) {
+        return reports.values().stream().anyMatch(r -> r.status() == VerifyStatus.FAILED) ? 1 : 0;
+    }
+
+    static int wireExitCode(WiringReport report) {
+        return report.status() == VerifyStatus.FAILED ? 1 : 0;
+    }
+
     static void printJson(Object value) throws IOException {
         System.out.println(JSON.writerWithDefaultPrettyPrinter().writeValueAsString(value));
     }
@@ -212,7 +220,7 @@ public final class VericodeCli implements Runnable {
             if (all) {
                 Map<String, VerificationReport> reports = engine.verifyAll(root);
                 printJson(reports);
-                return reports.values().stream().anyMatch(r -> r.status() == VerifyStatus.FAILED) ? 1 : 0;
+                return verifyExitCode(reports);
             }
             if (capsuleId == null) {
                 System.err.println("Provide <capsuleId> or --all");
@@ -220,7 +228,7 @@ public final class VericodeCli implements Runnable {
             }
             VerificationReport report = engine.verify(root, capsuleId);
             printJson(report);
-            return report.status() == VerifyStatus.FAILED ? 1 : 0;
+            return verifyExitCode(Map.of(capsuleId, report));
         }
     }
 
@@ -233,7 +241,7 @@ public final class VericodeCli implements Runnable {
         public Integer call() throws Exception {
             WiringReport report = createEngine().wireCheck(workspace(workspace), capsuleId);
             printJson(report);
-            return report.status() == VerifyStatus.FAILED ? 1 : 0;
+            return wireExitCode(report);
         }
     }
 

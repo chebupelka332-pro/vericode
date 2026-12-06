@@ -101,4 +101,11 @@ class McpStdioServerTest {
         String json = output.substring(output.indexOf("\r\n\r\n") + 4);
         assertEquals(7, JSON.readTree(json).get("id").asInt());
     }
+
+    @Test
+    void malformedContentLengthYieldsParseErrorAndLoopContinues() throws Exception {
+        String output = run("Content-Length: abc\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+        assertTrue(output.contains("-32700"));
+        assertTrue(output.contains("\"id\":1"));
+    }
 }

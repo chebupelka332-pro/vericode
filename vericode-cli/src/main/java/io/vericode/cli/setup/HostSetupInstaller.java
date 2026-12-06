@@ -83,7 +83,14 @@ public final class HostSetupInstaller {
     }
 
     private String hookCommand(String host, String event) {
-        return bundleDir.resolve("bin/vericode-hook") + " --host " + host + " " + event;
+        return shellQuote(bundleDir.resolve("bin/vericode-hook").toString()) + " --host " + host + " " + event;
+    }
+
+    private static String shellQuote(String path) {
+        if (path.matches("[A-Za-z0-9_@%+=:,./-]+")) {
+            return path;
+        }
+        return "'" + path.replace("'", "'\\''") + "'";
     }
 
     private void installClaude(Path homeDir, Path projectDir, List<String> actions) {
