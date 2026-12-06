@@ -34,4 +34,8 @@ subprojects {
         useJUnitPlatform()
         maxHeapSize = "1g"
     }
+
+    configurations.configureEach {
+        resolutionStrategy.force("org.slf4j:slf4j-api:2.0.16")
+    }
 }
