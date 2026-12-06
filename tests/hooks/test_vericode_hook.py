@@ -483,6 +483,103 @@ class VericodeHookTest(unittest.TestCase):
             index_src = f.read()
         self.assertIn("(output && output.args)", index_src)
 
+    def test_opencode_index_js_rejects_denied_tool(self):
+        import shutil
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "LOCKED_IMPL",
+            "targetClassFile": "src/main/java/com/acme/Cap1.java",
+            "lockedPaths": [],
+        })
+        index_url = "file://" + os.path.join(REPO_ROOT, "index.js")
+        script = f"""
+import VericodePlugin from {json.dumps(index_url)};
+const plugin = await VericodePlugin({{ directory: {json.dumps(self.ws)} }});
+let rejected = false;
+try {{
+  await plugin["tool.execute.before"](
+    {{ tool: "write", sessionID: "s1", callID: "c1" }},
+    {{ args: {{ filePath: "src/main/java/com/acme/Other.java", content: "class Other {{}}" }} }}
+  );
+}} catch (err) {{
+  rejected = err.message.includes("LOCKED_IMPL");
+}}
+if (!rejected) process.exit(1);
+"""
+        proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"index.js did not reject denied tool: {proc.stderr}")
+
+    def test_on_prompt_ignores_mid_turn_invocation_num_gt_1(self):
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "AWAITING_HUMAN",
+            "attempt": 3,
+            "continuationActive": True,
+            "awaitingReason": "3 failed attempts",
+        })
+        p2 = self._run_hook(["on-prompt"], {
+            "hookEventName": "PreInvocation",
+            "invocationNum": 2,
+            "cwd": self.ws,
+            "lastUserInput": "unlock",
+        })
+        self.assertEqual(p2.returncode, 0)
+        st = self._read_json("state.json")
+        self.assertTrue(st["continuationActive"])
+        self.assertEqual(st["phase"], "AWAITING_HUMAN")
+
+        p1 = self._run_hook(["on-prompt"], {
+            "hookEventName": "PreInvocation",
+            "invocationNum": 1,
+            "cwd": self.ws,
+            "lastUserInput": "unlock",
+        })
+        self.assertEqual(p1.returncode, 0)
+        st2 = self._read_json("state.json")
+        self.assertFalse(st2["continuationActive"])
+        self.assertEqual(st2["phase"], "SPEC_DRAFT")
+
+    def test_idle_vericode_shell_protection_and_fd_duplication_allowed(self):
+        # IDLE with empty locks still blocks .vericode/ shell mutation
+        for cmd in (
+            "rm -rf .vericode/state.json",
+            "echo '{}' > .vericode/locks.json",
+            "python3 -c \"open('.vericode/state.json','w').write('{}')\"",
+        ):
+            p = self._run_hook(["pre-tool"], {
+                "cwd": self.ws,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            })
+            self.assertEqual(json.loads(p.stdout)["decision"], "deny", f"Expected deny in IDLE for: {cmd}")
+
+        # idleEditMaxLines == 0 blocks shell redirections/inline scripts to .java
+        self._write_json("config.json", {"idleEditMaxLines": 0, "blockIdleBranching": True})
+        for cmd in (
+            "echo 'class A {}' > src/main/java/com/acme/A.java",
+            "python3 -c \"open('src/main/java/com/acme/A.java','w').write('x')\"",
+        ):
+            p = self._run_hook(["pre-tool"], {
+                "cwd": self.ws,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            })
+            self.assertEqual(json.loads(p.stdout)["decision"], "deny", f"Expected deny for idleEditMaxLines=0: {cmd}")
+
+        # LOCKED_IMPL allows fd duplications like 2>&1 and >&2
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "LOCKED_IMPL",
+            "targetClassFile": "src/main/java/com/acme/Cap1.java",
+            "lockedPaths": [],
+        })
+        for ok_cmd in ("./gradlew test 2>&1", "git status >&2"):
+            p = self._run_hook(["pre-tool"], {
+                "cwd": self.ws,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": ok_cmd}},
+            })
+            self.assertEqual(json.loads(p.stdout)["decision"], "allow", f"Expected allow for fd dup: {ok_cmd}")
+
 
 if __name__ == "__main__":
     unittest.main()

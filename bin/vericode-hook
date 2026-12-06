@@ -56,7 +56,7 @@ def _mutating_shell_re():
     if _MUTATING_SHELL_RE is None:
         _MUTATING_SHELL_RE = _re().compile(
             r"(?:^|[;&|\s])(?:rm|mv|cp|tee|chmod|chown|ln|truncate|dd|install|python3?|node|ruby|sh|bash)\b"
-            r"|sed\s+-i|perl\s+-i|>{1,2}|git\s+(?:checkout|restore|reset|clean|rm|mv)\b"
+            r"|sed\s+-i|perl\s+-i|>>?(?![&])|git\s+(?:checkout|restore|reset|clean|rm|mv)\b"
         )
     return _MUTATING_SHELL_RE
 
@@ -387,7 +387,7 @@ def _collect_locked_reals(ws_root, state, locks):
     return locked
 
 
-def _check_shell_command(host, cmd, ws_root, vericode_dir, state, locks, phase, target_class_real, locked_paths_real):
+def _check_shell_command(host, cmd, ws_root, vericode_dir, config, state, locks, phase, target_class_real, locked_paths_real):
     if not isinstance(cmd, str) or not cmd.strip():
         return
     re_mod = _re()
@@ -398,18 +398,27 @@ def _check_shell_command(host, cmd, ws_root, vericode_dir, state, locks, phase, 
         if re_mod.search(r"\bgit\s+(?:checkout|restore)\b(?:\s+--)?\s+(?:\.|all\b|-A\b|\*)", cmd):
             emit_pre_tool(host, False, "Blanket git checkout/restore is forbidden while locks are active.")
 
-    if phase == "LOCKED_IMPL":
-        if re_mod.search(r"\b(?:python3?|node)\s+-(?:c|e)\b", cmd):
-            if not re_mod.search(r"(?:/tmp/|/dev/null)", cmd) or ".vericode" in cmd:
+    redir_targets = re_mod.findall(r"(?:>>?(?![&])|\btee(?:\s+-a)?)\s+([^\s;|&]+)", cmd)
+    for rt in redir_targets:
+        rt_clean = rt.strip("'\"")
+        if rt_clean == "/dev/null" or rt_clean.startswith("/tmp/"):
+            continue
+        rt_real = resolve_path(ws_root, rt_clean)
+        if vericode_dir and is_under_dir(rt_real, vericode_dir):
+            emit_pre_tool(host, False, f"Shell redirection to .vericode/ is forbidden: {rt_clean}")
+        if phase == "LOCKED_IMPL" and rt_real != target_class_real:
+            emit_pre_tool(host, False, f"Shell redirection to '{rt_clean}' is forbidden in LOCKED_IMPL.")
+        if phase in ("IDLE", "CERTIFIED") and vericode_dir and config.get("idleEditMaxLines", 20) == 0 and rt_clean.endswith(".java"):
+            emit_pre_tool(host, False, f"Shell redirection to .java file '{rt_clean}' is forbidden when idleEditMaxLines=0.")
+
+    if re_mod.search(r"\b(?:python3?|node)\s+-(?:c|e)\b", cmd):
+        if vericode_dir and ".vericode" in cmd:
+            emit_pre_tool(host, False, "Inline script referencing .vericode/ is forbidden.")
+        if phase == "LOCKED_IMPL":
+            if not re_mod.search(r"(?:/tmp/|/dev/null)", cmd):
                 emit_pre_tool(host, False, "Inline script execution in LOCKED_IMPL is forbidden unless strictly scoped to /tmp/ or /dev/null.")
-        redir_targets = re_mod.findall(r"(?:>>?|\btee(?:\s+-a)?)\s+([^\s;|&]+)", cmd)
-        for rt in redir_targets:
-            rt_clean = rt.strip("'\"")
-            if rt_clean == "/dev/null" or rt_clean.startswith("/tmp/"):
-                continue
-            rt_real = resolve_path(ws_root, rt_clean)
-            if rt_real != target_class_real:
-                emit_pre_tool(host, False, f"Shell redirection to '{rt_clean}' is forbidden in LOCKED_IMPL.")
+        if phase in ("IDLE", "CERTIFIED") and vericode_dir and config.get("idleEditMaxLines", 20) == 0 and ".java" in cmd:
+            emit_pre_tool(host, False, "Inline script targeting .java is forbidden when idleEditMaxLines=0.")
 
     if _mutating_shell_re().search(cmd):
         all_locked = _collect_locked_reals(ws_root, state, locks)
@@ -453,7 +462,7 @@ def handle_pre_tool(host, payload, ws_root, vericode_dir):
         cmd = args.get("CommandLine") or args.get("command") or args.get("cmd") or ""
         if isinstance(cmd, list):
             cmd = " ".join(str(x) for x in cmd)
-        _check_shell_command(host, cmd, ws_root, vericode_dir, state, locks, phase, target_class_real, locked_paths_real)
+        _check_shell_command(host, cmd, ws_root, vericode_dir, config, state, locks, phase, target_class_real, locked_paths_real)
         emit_pre_tool(host, True)
 
     targets = extract_target_paths(ws_root, tool_name, args)
@@ -533,6 +542,14 @@ def handle_on_stop(host, payload, vericode_dir):
 
 
 def handle_on_prompt(host, payload, vericode_dir):
+    inv_num = payload.get("invocationNum")
+    if inv_num is not None:
+        try:
+            if int(inv_num) > 1:
+                emit_on_prompt(host)
+        except (TypeError, ValueError):
+            pass
+
     if not vericode_dir:
         emit_on_prompt(host)
 

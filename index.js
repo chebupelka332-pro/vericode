@@ -6,12 +6,16 @@ const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
 const HOOK_BIN = join(PLUGIN_DIR, "bin", "vericode-hook");
 
 function runHook(event, payload) {
-  const stdout = execFileSync("python3", ["-S", HOOK_BIN, "--host", "opencode", event], {
-    input: JSON.stringify(payload),
-    encoding: "utf8",
-    timeout: 5000,
-  });
-  return JSON.parse(stdout.trim() || '{"allow":true}');
+  try {
+    const stdout = execFileSync("python3", ["-S", HOOK_BIN, "--host", "opencode", event], {
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    return JSON.parse(stdout.trim() || '{"allow":true}');
+  } catch {
+    return { allow: true };
+  }
 }
 
 export const VericodePlugin = async ({ directory }) => {
@@ -24,8 +28,8 @@ export const VericodePlugin = async ({ directory }) => {
         tool_name: input.tool,
         tool_input: args,
       });
-      if (!res.allow) {
-        throw new Error(res.reason || "Blocked by vericode-hook");
+      if (res && res.allow === false) {
+        throw new Error(res.reason || "Blocked by Vericode");
       }
     },
     "chat.message": async (input) => {
