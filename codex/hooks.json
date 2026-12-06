@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'exec \"${VERICODE_HOME:-.}/bin/vericode-hook\" --host codex pre-tool'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'exec \"${VERICODE_HOME:-.}/bin/vericode-hook\" --host codex on-stop'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'exec \"${VERICODE_HOME:-.}/bin/vericode-hook\" --host codex on-prompt'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

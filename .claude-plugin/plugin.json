@@ -1,0 +1,17 @@
+{
+  "name": "vericode",
+  "version": "0.1.0",
+  "description": "Zero-Drift Intent Crystallization & Out-of-Band Verification Harness for Java",
+  "author": {
+    "name": "chebupelka332-pro"
+  },
+  "license": "MIT",
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": {
+    "vericode": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/vericode",
+      "args": ["mcp"]
+    }
+  }
+}

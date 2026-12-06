@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "vericode": {
+      "command": "sh",
+      "args": ["-c", "exec \"${PLUGIN_ROOT:-.}/bin/vericode\" mcp"]
+    }
+  }
+}

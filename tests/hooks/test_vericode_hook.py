@@ -1,0 +1,488 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+HOOK_BIN = os.path.join(REPO_ROOT, "bin", "vericode-hook")
+CLI_BIN = os.path.join(REPO_ROOT, "bin", "vericode")
+
+
+class VericodeHookTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = os.path.realpath(self.tmp.name)
+        self.vericode_dir = os.path.join(self.ws, ".vericode")
+        os.makedirs(self.vericode_dir, exist_ok=True)
+        os.makedirs(os.path.join(self.ws, "src", "main", "java", "com", "acme"), exist_ok=True)
+        self._write_json("config.json", {
+            "mode": "SOLO",
+            "idleEditMaxLines": 20,
+            "blockIdleBranching": True,
+        })
+        self._write_json("state.json", {
+            "activeCapsuleId": None,
+            "phase": "IDLE",
+            "previousPhase": None,
+            "attempt": 0,
+            "maxAttempts": 3,
+            "idleEditedLines": 0,
+            "continuationActive": False,
+            "targetClassFile": None,
+            "lockedPaths": [],
+            "awaitingReason": None,
+        })
+        self._write_json("locks.json", {"capsules": {}})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_json(self, name, data):
+        with open(os.path.join(self.vericode_dir, name), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def _read_json(self, name):
+        with open(os.path.join(self.vericode_dir, name), "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def _run_hook(self, args, payload):
+        proc = subprocess.run(
+            [HOOK_BIN] + args,
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            cwd=self.ws,
+        )
+        return proc
+
+    def test_host_formats_pre_tool_deny(self):
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "LOCKED_IMPL",
+            "targetClassFile": "src/main/java/com/acme/Cap1.java",
+            "lockedPaths": [],
+            "continuationActive": False,
+            "idleEditedLines": 0,
+        })
+
+        # Antigravity
+        p_agy = self._run_hook(["pre-tool"], {
+            "hookEventName": "PreToolUse",
+            "cwd": self.ws,
+            "toolCall": {"name": "write_file", "args": {"Path": "src/main/java/com/acme/Other.java", "Content": "class Other {}"}},
+        })
+        self.assertEqual(p_agy.returncode, 0)
+        self.assertEqual(json.loads(p_agy.stdout)["decision"], "deny")
+
+        # Claude Code
+        p_claude = self._run_hook(["pre-tool"], {
+            "hook_event_name": "PreToolUse",
+            "cwd": self.ws,
+            "tool_name": "Write",
+            "tool_input": {"file_path": "src/main/java/com/acme/Other.java", "content": "class Other {}"},
+        })
+        self.assertEqual(p_claude.returncode, 0)
+        out_claude = json.loads(p_claude.stdout)
+        self.assertEqual(out_claude["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # Codex
+        p_codex = self._run_hook(["--host", "codex", "pre-tool"], {
+            "hook_event_name": "PreToolUse",
+            "cwd": self.ws,
+            "tool_name": "Write",
+            "tool_input": {"file_path": "src/main/java/com/acme/Other.java", "content": "class Other {}"},
+        })
+        self.assertEqual(p_codex.returncode, 0)
+        self.assertEqual(json.loads(p_codex.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+        # OpenCode
+        p_oc = self._run_hook(["--host", "opencode", "pre-tool"], {
+            "cwd": self.ws,
+            "tool_name": "write",
+            "tool_input": {"filePath": "src/main/java/com/acme/Other.java", "content": "class Other {}"},
+        })
+        self.assertEqual(p_oc.returncode, 0)
+        out_oc = json.loads(p_oc.stdout)
+        self.assertFalse(out_oc["allow"])
+        self.assertTrue(len(out_oc["reason"]) > 0)
+
+    def test_path_traversal_and_symlink_bypass_blocked(self):
+        spec_dir = os.path.join(self.vericode_dir, "specs")
+        os.makedirs(spec_dir, exist_ok=True)
+        spec_file = os.path.join(spec_dir, "A.yaml")
+        with open(spec_file, "w", encoding="utf-8") as f:
+            f.write("capsule: A\n")
+
+        self._write_json("locks.json", {
+            "capsules": {
+                "A": {
+                    "capsuleId": "A",
+                    "targetClass": "com.acme.A",
+                    "targetClassFile": "src/main/java/com/acme/A.java",
+                    "specPath": ".vericode/specs/A.yaml",
+                    "harnessPath": ".vericode/harnesses/ACheck.java",
+                    "fileSha256": {},
+                }
+            }
+        })
+
+        # Relative path traversal src/../.vericode/specs/A.yaml
+        p_trav = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "edit_file", "args": {"Path": "src/../.vericode/specs/A.yaml", "Replacement": "hacked"}},
+        })
+        self.assertEqual(json.loads(p_trav.stdout)["decision"], "deny")
+
+        # Symlink pointing to locked spec
+        link_path = os.path.join(self.ws, "sneaky_link.yaml")
+        os.symlink(spec_file, link_path)
+        p_sym = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "write_file", "args": {"Path": "sneaky_link.yaml", "Content": "hacked"}},
+        })
+        self.assertEqual(json.loads(p_sym.stdout)["decision"], "deny")
+
+        # Shell command touching .vericode or locked file
+        p_sh = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "sed -i 's/a/b/' src/../.vericode/specs/A.yaml"}},
+        })
+        self.assertEqual(json.loads(p_sh.stdout)["decision"], "deny")
+
+        p_rm = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -f .vericode/locks.json"}},
+        })
+        self.assertEqual(json.loads(p_rm.stdout)["decision"], "deny")
+
+    def test_apply_patch_locked_file_blocked(self):
+        self._write_json("locks.json", {
+            "capsules": {
+                "A": {
+                    "capsuleId": "A",
+                    "targetClassFile": "src/main/java/com/acme/A.java",
+                    "specPath": ".vericode/specs/A.yaml",
+                    "harnessPath": ".vericode/harnesses/ACheck.java",
+                    "fileSha256": {},
+                }
+            }
+        })
+        patch_text = "*** Begin Patch\n*** Update File: src/main/java/com/acme/A.java\n@@\n-old\n+new\n*** End Patch\n"
+        p = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "apply_patch", "args": {"input": patch_text}},
+        })
+        self.assertEqual(json.loads(p.stdout)["decision"], "deny")
+
+    def test_idle_edit_max_lines_and_branching(self):
+        # idleEditMaxLines = 0 blocks any .java edit
+        self._write_json("config.json", {"idleEditMaxLines": 0, "blockIdleBranching": True})
+        p0 = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "edit_file", "args": {"Path": "src/main/java/com/acme/Foo.java", "Replacement": "int x = 1;"}},
+        })
+        self.assertEqual(json.loads(p0.stdout)["decision"], "deny")
+
+        # idleEditMaxLines = 20 with blockIdleBranching = True
+        self._write_json("config.json", {"idleEditMaxLines": 20, "blockIdleBranching": True})
+        self._write_json("state.json", {"phase": "IDLE", "idleEditedLines": 0})
+
+        # Small non-branching edit (3 lines) -> allowed and increments counter
+        p_ok = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "edit_file", "args": {"Path": "src/main/java/com/acme/Foo.java", "Replacement": "int a = 1;\nint b = 2;\nint c = 3;"}},
+        })
+        self.assertEqual(json.loads(p_ok.stdout)["decision"], "allow")
+        self.assertEqual(self._read_json("state.json")["idleEditedLines"], 3)
+
+        # Branching edit -> denied
+        p_branch = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "edit_file", "args": {"Path": "src/main/java/com/acme/Foo.java", "Replacement": "if (a > 0) {\n  return 1;\n}"}},
+        })
+        self.assertEqual(json.loads(p_branch.stdout)["decision"], "deny")
+
+        # Exceeding 20 lines cumulative -> denied
+        big_edit = "\n".join([f"int v{i} = {i};" for i in range(18)])
+        p_big = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "edit_file", "args": {"Path": "src/main/java/com/acme/Foo.java", "Replacement": big_edit}},
+        })
+        self.assertEqual(json.loads(p_big.stdout)["decision"], "deny")
+
+        # idleEditMaxLines = -1 allows unlimited + branching
+        self._write_json("config.json", {"idleEditMaxLines": -1, "blockIdleBranching": True})
+        p_unlim = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "edit_file", "args": {"Path": "src/main/java/com/acme/Foo.java", "Replacement": "if (x > 0) {\n" + big_edit + "\n}"}},
+        })
+        self.assertEqual(json.loads(p_unlim.stdout)["decision"], "allow")
+
+    def test_locked_impl_whitelist_and_wiring_lock(self):
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "LOCKED_IMPL",
+            "targetClassFile": "src/main/java/com/acme/Cap1.java",
+            "lockedPaths": [],
+        })
+        p_allow = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "write_file", "args": {"Path": "src/main/java/com/acme/Cap1.java", "Content": "class Cap1 {}"}},
+        })
+        self.assertEqual(json.loads(p_allow.stdout)["decision"], "allow")
+
+        p_deny_test = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "write_file", "args": {"Path": "src/test/java/com/acme/Cap1Test.java", "Content": "class Cap1Test {}"}},
+        })
+        self.assertEqual(json.loads(p_deny_test.stdout)["decision"], "deny")
+
+        # WIRING phase: targetClassFile and lockedPaths denied, adapter allowed
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "WIRING",
+            "targetClassFile": "src/main/java/com/acme/Cap1.java",
+            "lockedPaths": ["src/main/java/com/acme/Port.java"],
+        })
+        p_wire_cap = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "edit_file", "args": {"Path": "src/main/java/com/acme/Cap1.java", "Replacement": "x"}},
+        })
+        self.assertEqual(json.loads(p_wire_cap.stdout)["decision"], "deny")
+
+        p_wire_port = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "edit_file", "args": {"Path": "src/main/java/com/acme/Port.java", "Replacement": "x"}},
+        })
+        self.assertEqual(json.loads(p_wire_port.stdout)["decision"], "deny")
+
+        p_wire_adapter = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "edit_file", "args": {"Path": "src/main/java/com/acme/Controller.java", "Replacement": "x"}},
+        })
+        self.assertEqual(json.loads(p_wire_adapter.stdout)["decision"], "allow")
+
+    def test_on_stop_continuation_and_loop_prevention(self):
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "LOCKED_IMPL",
+            "continuationActive": False,
+        })
+        # First stop -> continue (Antigravity) and sets continuationActive=True
+        p1 = self._run_hook(["on-stop"], {"hookEventName": "Stop", "cwd": self.ws})
+        self.assertEqual(p1.returncode, 0)
+        self.assertEqual(json.loads(p1.stdout)["decision"], "continue")
+        self.assertTrue(self._read_json("state.json")["continuationActive"])
+
+        # Second stop -> allow (prevents infinite loop)
+        p2 = self._run_hook(["on-stop"], {"hookEventName": "Stop", "cwd": self.ws})
+        self.assertEqual(p2.returncode, 0)
+        self.assertEqual(json.loads(p2.stdout)["decision"], "allow")
+
+        # Claude Code stop_hook_active=True -> allow
+        p_claude = self._run_hook(["on-stop"], {"hook_event_name": "Stop", "cwd": self.ws, "stop_hook_active": True})
+        self.assertEqual(p_claude.returncode, 0)
+
+        # Claude Code WIRING with continuationActive=False -> exit 2
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "WIRING",
+            "continuationActive": False,
+        })
+        p_claude_block = self._run_hook(["on-stop"], {"hook_event_name": "Stop", "cwd": self.ws, "stop_hook_active": False})
+        self.assertEqual(p_claude_block.returncode, 2)
+        self.assertIn("vericode_wire_check", p_claude_block.stderr)
+
+    def test_on_prompt_resets_continuation_and_unlocks_awaiting_human(self):
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "AWAITING_HUMAN",
+            "attempt": 3,
+            "continuationActive": True,
+            "awaitingReason": "3 failed attempts",
+        })
+        p = self._run_hook(["on-prompt"], {
+            "hookEventName": "PreInvocation",
+            "cwd": self.ws,
+            "lastUserInput": "Да, разблокируй паспорт",
+        })
+        self.assertEqual(p.returncode, 0)
+        st = self._read_json("state.json")
+        self.assertFalse(st["continuationActive"])
+        self.assertEqual(st["phase"], "SPEC_DRAFT")
+        self.assertEqual(st["attempt"], 0)
+        self.assertIsNone(st["awaitingReason"])
+
+    def test_cli_hook_delegation(self):
+        p = subprocess.run(
+            [CLI_BIN, "hook", "pre-tool"],
+            input=json.dumps({
+                "cwd": self.ws,
+                "toolCall": {"name": "read_file", "args": {"Path": "src/main/java/com/acme/Foo.java"}},
+            }),
+            text=True,
+            capture_output=True,
+            cwd=self.ws,
+        )
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(json.loads(p.stdout)["decision"], "allow")
+
+    def test_hook_latency_under_budget(self):
+        import importlib.machinery
+        import importlib.util
+        import io
+
+        loader = importlib.machinery.SourceFileLoader("vericode_hook_mod", HOOK_BIN)
+        spec = importlib.util.spec_from_loader("vericode_hook_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        payload = json.dumps({
+            "cwd": self.ws,
+            "toolCall": {"name": "read_file", "args": {"Path": "src/main/java/com/acme/Foo.java"}},
+        })
+
+        # In-process hook logic must be < 5ms
+        t0 = time.perf_counter()
+        runs = 20
+        for _ in range(runs):
+            old_stdin, old_stdout, old_argv = sys.stdin, sys.stdout, sys.argv
+            try:
+                sys.stdin = io.StringIO(payload)
+                sys.stdout = io.StringIO()
+                sys.argv = [HOOK_BIN, "pre-tool"]
+                with self.assertRaises(SystemExit) as cm:
+                    mod.main()
+                self.assertEqual(cm.exception.code, 0)
+            finally:
+                sys.stdin, sys.stdout, sys.argv = old_stdin, old_stdout, old_argv
+        in_proc_ms = ((time.perf_counter() - t0) / runs) * 1000.0
+        self.assertLess(in_proc_ms, 5.0, f"In-process hook latency {in_proc_ms:.2f}ms exceeded 5ms")
+
+        # Cold subprocess invocation (including python3 startup) must stay well under 75ms
+        subprocess.run([HOOK_BIN, "pre-tool"], input=payload, text=True, capture_output=True, cwd=self.ws)
+        t1 = time.perf_counter()
+        sub_runs = 5
+        for _ in range(sub_runs):
+            proc = subprocess.run([HOOK_BIN, "pre-tool"], input=payload, text=True, capture_output=True, cwd=self.ws)
+            self.assertEqual(proc.returncode, 0)
+        sub_ms = ((time.perf_counter() - t1) / sub_runs) * 1000.0
+        self.assertLess(sub_ms, 75.0, f"Subprocess hook latency {sub_ms:.2f}ms exceeded 75ms")
+
+    def test_shell_destructive_git_basename_and_locked_impl_redirections(self):
+        self._write_json("locks.json", {
+            "capsules": {
+                "A": {
+                    "capsuleId": "A",
+                    "targetClassFile": "src/main/java/com/acme/A.java",
+                    "specPath": ".vericode/specs/A.yaml",
+                    "harnessPath": ".vericode/harnesses/ACheck.java",
+                    "fileSha256": {},
+                }
+            }
+        })
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "LOCKED_IMPL",
+            "targetClassFile": "src/main/java/com/acme/Cap1.java",
+            "lockedPaths": [],
+        })
+
+        for cmd in (
+            "git reset --hard HEAD",
+            "git checkout -- .",
+            "git restore .",
+            "git clean -fd",
+            "rm A.java",
+            "sed -i 's/old/new/' A.yaml",
+            "echo hack > src/main/java/com/acme/Other.java",
+            "cat foo | tee src/main/java/com/acme/Other.java",
+            "python3 -c \"open('x.java','w').write('y')\"",
+            "node -e \"require('fs').writeFileSync('x.java','y')\"",
+        ):
+            p = self._run_hook(["pre-tool"], {
+                "cwd": self.ws,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            })
+            self.assertEqual(json.loads(p.stdout)["decision"], "deny", f"Expected deny for: {cmd}")
+
+        for allowed_cmd in (
+            "./gradlew test",
+            "git status",
+            "git diff",
+            "python3 -c \"print('ok')\" > /tmp/out.txt",
+            "echo ok > /dev/null",
+        ):
+            p = self._run_hook(["pre-tool"], {
+                "cwd": self.ws,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": allowed_cmd}},
+            })
+            self.assertEqual(json.loads(p.stdout)["decision"], "allow", f"Expected allow for: {allowed_cmd}")
+
+    def test_idle_difflib_net_added_lines_ignores_unchanged_context(self):
+        self._write_json("config.json", {"idleEditMaxLines": 5, "blockIdleBranching": True})
+        self._write_json("state.json", {"phase": "IDLE", "idleEditedLines": 0})
+
+        old_block = "if (existing > 0) {\n    int a = 1;\n    int b = 2;\n    int c = 3;\n}"
+        new_block = "if (existing > 0) {\n    int a = 1;\n    int b = 2;\n    int c = 3;\n    int d = 4;\n}"
+        p = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": "src/main/java/com/acme/Foo.java",
+                    "Target": old_block,
+                    "Replacement": new_block,
+                },
+            },
+        })
+        self.assertEqual(json.loads(p.stdout)["decision"], "allow")
+        self.assertEqual(self._read_json("state.json")["idleEditedLines"], 1)
+
+        # Adding a new branching line in Edits array must still be denied
+        p_branch = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": "src/main/java/com/acme/Foo.java",
+                    "Edits": [{"Target": "int d = 4;", "Replacement": "int d = 4;\nif (d > 0) { d = 5; }"}],
+                },
+            },
+        })
+        self.assertEqual(json.loads(p_branch.stdout)["decision"], "deny")
+
+    def test_manifests_and_opencode_plugin_valid(self):
+        json_files = [
+            "plugin.json",
+            "mcp_config.json",
+            "hooks.json",
+            ".mcp.json",
+            ".claude-plugin/plugin.json",
+            ".claude-plugin/mcp.json",
+            "hooks/hooks.json",
+            "package.json",
+            "codex/hooks.json",
+        ]
+        loaded = {}
+        for rel in json_files:
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as f:
+                loaded[rel] = json.load(f)
+
+        self.assertEqual(loaded["hooks.json"]["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "python3 ./bin/vericode-hook pre-tool")
+        self.assertEqual(loaded["mcp_config.json"]["mcpServers"]["vericode"]["command"], "sh")
+        self.assertIn("${CLAUDE_PLUGIN_ROOT}", loaded[".mcp.json"]["mcpServers"]["vericode"]["command"])
+        self.assertIn("mcpServers", loaded[".claude-plugin/plugin.json"])
+        self.assertIn("${VERICODE_HOME:-.}", loaded["codex/hooks.json"]["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+
+        with open(os.path.join(REPO_ROOT, "index.js"), "r", encoding="utf-8") as f:
+            index_src = f.read()
+        self.assertIn("(output && output.args)", index_src)
+
+
+if __name__ == "__main__":
+    unittest.main()

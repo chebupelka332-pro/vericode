@@ -1,0 +1,589 @@
+#!/usr/bin/python3 -S
+import json
+import os
+import sys
+
+READ_ONLY_TOOLS = frozenset({
+    "read_file", "Read", "view_file", "view_file_outline", "view_code_item",
+    "grep_search", "Grep", "Glob", "find_by_name", "list_dir", "LS",
+    "ask_question", "update_steps", "list_resources", "read_resource",
+})
+
+WRITE_TOOLS = frozenset({
+    "write_to_file", "write_file", "Write", "edit_file", "Edit", "MultiEdit",
+    "replace_file_content", "multi_replace_file_content", "apply_patch",
+    "NotebookEdit", "create_file", "patch_file", "write", "edit",
+})
+
+SHELL_TOOLS = frozenset({
+    "run_command", "Bash", "bash", "shell", "execute_command", "terminal",
+})
+
+_PATCH_FILE_RE = None
+_BRANCHING_RE = None
+_UNLOCK_RE = None
+_MUTATING_SHELL_RE = None
+
+
+def _re():
+    import re
+    return re
+
+
+def _patch_file_re():
+    global _PATCH_FILE_RE
+    if _PATCH_FILE_RE is None:
+        _PATCH_FILE_RE = _re().compile(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$", _re().MULTILINE)
+    return _PATCH_FILE_RE
+
+
+def _branching_re():
+    global _BRANCHING_RE
+    if _BRANCHING_RE is None:
+        _BRANCHING_RE = _re().compile(r"\b(?:if|switch|for|while)\s*\(")
+    return _BRANCHING_RE
+
+
+def _unlock_re():
+    global _UNLOCK_RE
+    if _UNLOCK_RE is None:
+        _UNLOCK_RE = _re().compile(r"(?:\b(?:unlock|разблокируй|approve)\b|/unlock|да,\s*разблокируй)", _re().IGNORECASE)
+    return _UNLOCK_RE
+
+
+def _mutating_shell_re():
+    global _MUTATING_SHELL_RE
+    if _MUTATING_SHELL_RE is None:
+        _MUTATING_SHELL_RE = _re().compile(
+            r"(?:^|[;&|\s])(?:rm|mv|cp|tee|chmod|chown|ln|truncate|dd|install|python3?|node|ruby|sh|bash)\b"
+            r"|sed\s+-i|perl\s+-i|>{1,2}|git\s+(?:checkout|restore|reset|clean|rm|mv)\b"
+        )
+    return _MUTATING_SHELL_RE
+
+
+def parse_args(argv):
+    host = None
+    event = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--host" and i + 1 < len(argv):
+            host = argv[i + 1]
+            i += 2
+        elif arg.startswith("--host="):
+            host = arg.split("=", 1)[1]
+            i += 1
+        elif arg in ("pre-tool", "on-stop", "on-prompt"):
+            event = arg
+            i += 1
+        else:
+            i += 1
+    return host, event
+
+
+def detect_host(payload, cli_host):
+    if cli_host:
+        return cli_host
+    if "toolCall" in payload or "hookEventName" in payload or "lastUserInput" in payload:
+        return "agy"
+    if "tool_name" in payload or "hook_event_name" in payload or "stop_hook_active" in payload or "prompt" in payload:
+        return "claude"
+    return "agy"
+
+
+def detect_event(payload, cli_event):
+    if cli_event:
+        return cli_event
+    ev = payload.get("hookEventName") or payload.get("hook_event_name") or ""
+    if ev == "PreToolUse":
+        return "pre-tool"
+    if ev == "Stop":
+        return "on-stop"
+    if ev in ("PreInvocation", "UserPromptSubmit", "chat.message"):
+        return "on-prompt"
+    if "toolCall" in payload or "tool_name" in payload or "tool" in payload:
+        return "pre-tool"
+    if "lastUserInput" in payload or "prompt" in payload or "userMessage" in payload:
+        return "on-prompt"
+    return "pre-tool"
+
+
+def find_workspace(payload):
+    start = payload.get("cwd")
+    if not start:
+        wps = payload.get("workspacePaths")
+        if isinstance(wps, list) and wps:
+            start = wps[0]
+    if not start or not os.path.isdir(start):
+        start = os.getcwd()
+    start = os.path.realpath(start)
+
+    cur = start
+    while True:
+        vdir = os.path.join(cur, ".vericode")
+        if os.path.isdir(vdir):
+            return cur, vdir
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+    cur = start
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")):
+            return cur, None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+    return start, None
+
+
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else default
+    except (OSError, ValueError):
+        return default
+
+
+def save_json_atomic(path, data):
+    import tempfile
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def resolve_path(ws_root, p):
+    if not p:
+        return None
+    return os.path.realpath(os.path.join(ws_root, p))
+
+
+def extract_tool_info(payload):
+    if "toolCall" in payload and isinstance(payload["toolCall"], dict):
+        tc = payload["toolCall"]
+        return tc.get("name") or "", tc.get("args") or {}
+    return payload.get("tool_name") or payload.get("tool") or "", payload.get("tool_input") or payload.get("args") or {}
+
+
+def extract_target_paths(ws_root, tool_name, args):
+    paths = []
+    for key in ("Path", "file_path", "filePath", "path", "TargetFile", "target_file"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            paths.append(val.strip())
+
+    if tool_name == "apply_patch" or any(k in args for k in ("patch", "input")):
+        text = args.get("patch") or args.get("input") or ""
+        if isinstance(text, str):
+            for m in _patch_file_re().finditer(text):
+                paths.append(m.group(1).strip())
+
+    resolved = []
+    seen = set()
+    for p in paths:
+        rp = resolve_path(ws_root, p)
+        if rp and rp not in seen:
+            seen.add(rp)
+            resolved.append((p, rp))
+    return resolved
+
+
+def _diff_added_lines(old_text, new_text):
+    if not old_text:
+        return new_text.splitlines()
+    import difflib
+    return [ln[2:] for ln in difflib.ndiff(old_text.splitlines(), new_text.splitlines()) if ln.startswith("+ ")]
+
+
+def extract_added_text(tool_name, args):
+    added_lines = []
+
+    if any(k in args for k in ("Replacement", "new_string", "NewText")):
+        new_val = args.get("Replacement") or args.get("new_string") or args.get("NewText") or ""
+        old_val = args.get("Target") or args.get("old_string") or args.get("OldText") or ""
+        if isinstance(new_val, str) and new_val:
+            added_lines.extend(_diff_added_lines(old_val if isinstance(old_val, str) else "", new_val))
+    else:
+        for key in ("Content", "content", "CodeContent"):
+            val = args.get(key)
+            if isinstance(val, str) and val:
+                added_lines.extend(val.splitlines())
+
+    for list_key in ("Edits", "edits", "ReplacementChunks"):
+        items = args.get(list_key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    new_v = item.get("Replacement") or item.get("new_string") or item.get("ReplacementContent") or item.get("content") or ""
+                    old_v = item.get("Target") or item.get("old_string") or item.get("TargetContent") or ""
+                    if isinstance(new_v, str) and new_v:
+                        added_lines.extend(_diff_added_lines(old_v if isinstance(old_v, str) else "", new_v))
+
+    if tool_name == "apply_patch" or "patch" in args or "input" in args:
+        text = args.get("patch") or args.get("input") or ""
+        if isinstance(text, str) and "*** " in text:
+            added_lines.extend(ln[1:] for ln in text.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+
+    if not added_lines:
+        return "", 0
+    return "\n".join(added_lines), len(added_lines)
+
+
+def extract_shell_tokens(cmd):
+    re_mod = _re()
+    raw_tokens = re_mod.findall(r"""'([^']*)'|"([^"]*)"|(\S+)""", cmd)
+    tokens = []
+    for a, b, c in raw_tokens:
+        tok = a or b or c
+        for part in re_mod.split(r"[=<>|;&]+", tok):
+            part = part.strip(" '\",;()")
+            if part:
+                tokens.append(part)
+    return tokens
+
+
+def emit_pre_tool(host, allow, reason=""):
+    if host == "opencode":
+        out = {"allow": allow}
+        if not allow:
+            out["reason"] = reason
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.exit(0)
+
+    if host in ("claude", "codex"):
+        if allow:
+            sys.stdout.write("{}\n")
+            sys.exit(0)
+        if os.environ.get("VERICODE_HOOK_EXIT2") == "1":
+            sys.stderr.write(reason + "\n")
+            sys.exit(2)
+        out = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        }
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.exit(0)
+
+    out = {"decision": "allow" if allow else "deny"}
+    if not allow:
+        out["reason"] = reason
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.exit(0)
+
+
+def emit_on_stop(host, allow, reason=""):
+    if host == "opencode":
+        out = {"allow": allow}
+        if not allow:
+            out["reason"] = reason
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.exit(0)
+
+    if host in ("claude", "codex"):
+        if allow:
+            sys.stdout.write("{}\n")
+            sys.exit(0)
+        sys.stderr.write(reason + "\n")
+        sys.exit(2)
+
+    out = {"decision": "allow" if allow else "continue"}
+    if not allow:
+        out["reason"] = reason
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.exit(0)
+
+
+def emit_on_prompt(host, message=None):
+    if host == "opencode":
+        sys.stdout.write(json.dumps({"allow": True}) + "\n")
+        sys.exit(0)
+    out = {}
+    if message:
+        out["systemMessage"] = message
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.exit(0)
+
+
+def is_under_dir(path_real, dir_real):
+    if not dir_real:
+        return False
+    return path_real == dir_real or path_real.startswith(dir_real + os.sep)
+
+
+def is_protected_vericode_internal(path_real, vericode_dir):
+    if not vericode_dir:
+        return False
+    for name in ("locks.json", "config.json", "state.json", "index.db"):
+        if path_real == os.path.join(vericode_dir, name):
+            return True
+    for subdir in ("cache", "vault"):
+        if is_under_dir(path_real, os.path.join(vericode_dir, subdir)):
+            return True
+    return False
+
+
+def check_permanent_locks(ws_root, vericode_dir, state, locks, target_real):
+    if is_protected_vericode_internal(target_real, vericode_dir):
+        return "Direct modification of .vericode internal state/locks/config is forbidden."
+
+    phase = state.get("phase") or "IDLE"
+    active_id = state.get("activeCapsuleId")
+    capsules = locks.get("capsules") or {}
+    for cap_id, entry in capsules.items():
+        if not isinstance(entry, dict):
+            continue
+        spec_real = resolve_path(ws_root, entry.get("specPath"))
+        harness_real = resolve_path(ws_root, entry.get("harnessPath"))
+        target_class_real = resolve_path(ws_root, entry.get("targetClassFile"))
+        sha_map = entry.get("fileSha256") or {}
+        extra_reals = {resolve_path(ws_root, k) for k in sha_map.keys()}
+
+        if target_real in (spec_real, harness_real, target_class_real) or target_real in extra_reals:
+            if active_id == cap_id:
+                if phase == "SPEC_DRAFT" and target_real in (spec_real, harness_real):
+                    continue
+                if phase == "LOCKED_IMPL" and target_real == target_class_real:
+                    continue
+            return f"File is permanently locked by certified capsule '{cap_id}'."
+    return None
+
+
+def _collect_locked_reals(ws_root, state, locks):
+    locked = set()
+    for p in (state.get("lockedPaths") or []):
+        if p:
+            rp = resolve_path(ws_root, p)
+            if rp:
+                locked.add(rp)
+    capsules = (locks.get("capsules") or {}) if isinstance(locks, dict) else {}
+    for entry in capsules.values():
+        if not isinstance(entry, dict):
+            continue
+        for k in ("specPath", "harnessPath", "targetClassFile"):
+            rp = resolve_path(ws_root, entry.get(k))
+            if rp:
+                locked.add(rp)
+        for k in (entry.get("fileSha256") or {}).keys():
+            rp = resolve_path(ws_root, k)
+            if rp:
+                locked.add(rp)
+    return locked
+
+
+def _check_shell_command(host, cmd, ws_root, vericode_dir, state, locks, phase, target_class_real, locked_paths_real):
+    if not isinstance(cmd, str) or not cmd.strip():
+        return
+    re_mod = _re()
+    has_active_locks = phase in ("LOCKED_IMPL", "WIRING") or bool((locks.get("capsules") or {}))
+    if has_active_locks:
+        if re_mod.search(r"\bgit\s+(?:reset\s+--hard|clean\b)", cmd):
+            emit_pre_tool(host, False, "Blanket destructive git command (reset --hard / clean) is forbidden while locks are active.")
+        if re_mod.search(r"\bgit\s+(?:checkout|restore)\b(?:\s+--)?\s+(?:\.|all\b|-A\b|\*)", cmd):
+            emit_pre_tool(host, False, "Blanket git checkout/restore is forbidden while locks are active.")
+
+    if phase == "LOCKED_IMPL":
+        if re_mod.search(r"\b(?:python3?|node)\s+-(?:c|e)\b", cmd):
+            if not re_mod.search(r"(?:/tmp/|/dev/null)", cmd) or ".vericode" in cmd:
+                emit_pre_tool(host, False, "Inline script execution in LOCKED_IMPL is forbidden unless strictly scoped to /tmp/ or /dev/null.")
+        redir_targets = re_mod.findall(r"(?:>>?|\btee(?:\s+-a)?)\s+([^\s;|&]+)", cmd)
+        for rt in redir_targets:
+            rt_clean = rt.strip("'\"")
+            if rt_clean == "/dev/null" or rt_clean.startswith("/tmp/"):
+                continue
+            rt_real = resolve_path(ws_root, rt_clean)
+            if rt_real != target_class_real:
+                emit_pre_tool(host, False, f"Shell redirection to '{rt_clean}' is forbidden in LOCKED_IMPL.")
+
+    if _mutating_shell_re().search(cmd):
+        all_locked = _collect_locked_reals(ws_root, state, locks)
+        if phase == "WIRING" and target_class_real:
+            all_locked.add(target_class_real)
+        locked_basenames = {os.path.basename(p) for p in all_locked if p}
+        for tok in extract_shell_tokens(cmd):
+            if "/" not in tok and "." not in tok:
+                continue
+            tok_real = resolve_path(ws_root, tok)
+            if not tok_real:
+                continue
+            if is_under_dir(tok_real, vericode_dir):
+                emit_pre_tool(host, False, f"Shell mutation referencing .vericode/ is forbidden: {tok}")
+            deny_reason = check_permanent_locks(ws_root, vericode_dir, state, locks, tok_real)
+            if deny_reason:
+                emit_pre_tool(host, False, deny_reason)
+            if os.path.basename(tok_real) in locked_basenames and not tok_real.startswith("/tmp/"):
+                emit_pre_tool(host, False, f"Shell mutation referencing locked file basename '{os.path.basename(tok_real)}' is forbidden.")
+            if phase == "LOCKED_IMPL" and tok_real != target_class_real and is_under_dir(tok_real, ws_root):
+                emit_pre_tool(host, False, f"LOCKED_IMPL forbids mutating '{tok}'; only '{state.get('targetClassFile')}' may be edited.")
+            if phase == "WIRING" and (tok_real == target_class_real or tok_real in locked_paths_real):
+                emit_pre_tool(host, False, f"WIRING forbids mutating locked file '{tok}'.")
+
+
+def handle_pre_tool(host, payload, ws_root, vericode_dir):
+    tool_name, args = extract_tool_info(payload)
+
+    if tool_name in READ_ONLY_TOOLS or tool_name.startswith("vericode_") or tool_name.startswith("mcp__vericode__"):
+        emit_pre_tool(host, True)
+
+    config = load_json(os.path.join(vericode_dir, "config.json"), {}) if vericode_dir else {}
+    state = load_json(os.path.join(vericode_dir, "state.json"), {}) if vericode_dir else {}
+    locks = load_json(os.path.join(vericode_dir, "locks.json"), {}) if vericode_dir else {}
+
+    phase = state.get("phase") or "IDLE"
+    target_class_real = resolve_path(ws_root, state.get("targetClassFile"))
+    locked_paths_real = {resolve_path(ws_root, p) for p in (state.get("lockedPaths") or []) if p}
+
+    if tool_name in SHELL_TOOLS or any(k in args for k in ("CommandLine", "command", "cmd")):
+        cmd = args.get("CommandLine") or args.get("command") or args.get("cmd") or ""
+        if isinstance(cmd, list):
+            cmd = " ".join(str(x) for x in cmd)
+        _check_shell_command(host, cmd, ws_root, vericode_dir, state, locks, phase, target_class_real, locked_paths_real)
+        emit_pre_tool(host, True)
+
+    targets = extract_target_paths(ws_root, tool_name, args)
+    if not targets and tool_name not in WRITE_TOOLS:
+        emit_pre_tool(host, True)
+
+    for raw_path, target_real in targets:
+        if vericode_dir:
+            deny_reason = check_permanent_locks(ws_root, vericode_dir, state, locks, target_real)
+            if deny_reason:
+                emit_pre_tool(host, False, deny_reason)
+
+        if phase == "LOCKED_IMPL":
+            if not target_class_real or target_real != target_class_real:
+                emit_pre_tool(
+                    host,
+                    False,
+                    f"LOCKED_IMPL whitelist: only '{state.get('targetClassFile')}' may be edited, denied '{raw_path}'.",
+                )
+        elif phase == "WIRING":
+            if is_under_dir(target_real, vericode_dir) or target_real == target_class_real or target_real in locked_paths_real:
+                emit_pre_tool(
+                    host,
+                    False,
+                    f"WIRING phase: '{raw_path}' is locked; edit only thin adapters or new wiring files.",
+                )
+        elif phase in ("IDLE", "CERTIFIED"):
+            enforce_idle = vericode_dir is not None or os.environ.get("VERICODE_ENFORCE_UNINITIALIZED") == "1"
+            if enforce_idle and raw_path.endswith(".java") and not raw_path.endswith(("Test.java", "Tests.java")):
+                max_lines = config.get("idleEditMaxLines", 20)
+                block_branching = config.get("blockIdleBranching", True)
+                if max_lines == 0:
+                    emit_pre_tool(
+                        host,
+                        False,
+                        "idleEditMaxLines=0: create a Vericode Task Passport via vericode_slice or request unlock.",
+                    )
+                if max_lines > 0:
+                    added_text, new_lines = extract_added_text(tool_name, args)
+                    if block_branching and added_text and _branching_re().search(added_text):
+                        emit_pre_tool(
+                            host,
+                            False,
+                            "IDLE edit adds branching (if/switch/for/while) with blockIdleBranching=true; create a Task Passport via vericode_slice.",
+                        )
+                    current_lines = int(state.get("idleEditedLines", 0) or 0)
+                    if current_lines + new_lines > max_lines:
+                        emit_pre_tool(
+                            host,
+                            False,
+                            f"IDLE edit budget exceeded ({current_lines} + {new_lines} > {max_lines}); create a Task Passport via vericode_slice.",
+                        )
+                    if vericode_dir and new_lines > 0:
+                        state["idleEditedLines"] = current_lines + new_lines
+                        save_json_atomic(os.path.join(vericode_dir, "state.json"), state)
+
+    emit_pre_tool(host, True)
+
+
+def handle_on_stop(host, payload, vericode_dir):
+    if not vericode_dir:
+        emit_on_stop(host, True)
+
+    state_path = os.path.join(vericode_dir, "state.json")
+    state = load_json(state_path, {})
+    phase = state.get("phase") or "IDLE"
+
+    if phase in ("LOCKED_IMPL", "WIRING"):
+        if payload.get("continuationActive") or payload.get("stop_hook_active") or state.get("continuationActive"):
+            emit_on_stop(host, True)
+        state["continuationActive"] = True
+        save_json_atomic(state_path, state)
+        next_tool = "vericode_verify" if phase == "LOCKED_IMPL" else "vericode_wire_check"
+        emit_on_stop(host, False, f"Task is in {phase} phase. Run {next_tool} before stopping.")
+
+    emit_on_stop(host, True)
+
+
+def handle_on_prompt(host, payload, vericode_dir):
+    if not vericode_dir:
+        emit_on_prompt(host)
+
+    state_path = os.path.join(vericode_dir, "state.json")
+    if not os.path.exists(state_path):
+        emit_on_prompt(host)
+
+    state = load_json(state_path, {})
+    changed = False
+    if state.get("continuationActive"):
+        state["continuationActive"] = False
+        changed = True
+
+    msg = None
+    user_text = payload.get("lastUserInput") or payload.get("prompt") or payload.get("userMessage") or ""
+    if state.get("phase") == "AWAITING_HUMAN" and isinstance(user_text, str) and _unlock_re().search(user_text):
+        state["phase"] = "SPEC_DRAFT"
+        state["attempt"] = 0
+        state["awaitingReason"] = None
+        changed = True
+        msg = "Vericode unlocked: phase transitioned from AWAITING_HUMAN to SPEC_DRAFT."
+
+    if changed:
+        save_json_atomic(state_path, state)
+
+    emit_on_prompt(host, msg)
+
+
+def main():
+    cli_host, cli_event = parse_args(sys.argv[1:])
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    host = detect_host(payload, cli_host)
+    event = detect_event(payload, cli_event)
+    ws_root, vericode_dir = find_workspace(payload)
+
+    if event == "pre-tool":
+        handle_pre_tool(host, payload, ws_root, vericode_dir)
+    elif event == "on-stop":
+        handle_on_stop(host, payload, vericode_dir)
+    elif event == "on-prompt":
+        handle_on_prompt(host, payload, vericode_dir)
+    else:
+        emit_pre_tool(host, True)
+
+
+if __name__ == "__main__":
+    main()
