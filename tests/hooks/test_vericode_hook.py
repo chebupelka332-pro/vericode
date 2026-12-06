@@ -580,6 +580,102 @@ if (!rejected) process.exit(1);
             })
             self.assertEqual(json.loads(p.stdout)["decision"], "allow", f"Expected allow for fd dup: {ok_cmd}")
 
+    def test_round2_fixes_coverage(self):
+        # 1. hooks.json flat Stop and PreInvocation arrays
+        with open(os.path.join(REPO_ROOT, "hooks.json"), "r", encoding="utf-8") as f:
+            hj = json.load(f)
+        self.assertIsInstance(hj["hooks"]["Stop"][0].get("command"), str)
+        self.assertIsInstance(hj["hooks"]["PreInvocation"][0].get("command"), str)
+
+        # 2. AWAITING_HUMAN blocks writes, empty-target write tools, and mutating shell commands
+        self._write_json("state.json", {"activeCapsuleId": "Cap1", "phase": "AWAITING_HUMAN"})
+        p_aw_write = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "write_file", "args": {"Path": "src/main/java/com/acme/Other.java", "Content": "x"}},
+        })
+        self.assertEqual(json.loads(p_aw_write.stdout)["decision"], "deny")
+        p_aw_empty = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "write_file", "args": {}},
+        })
+        self.assertEqual(json.loads(p_aw_empty.stdout)["decision"], "deny")
+        p_aw_sh = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -f foo.txt"}},
+        })
+        self.assertEqual(json.loads(p_aw_sh.stdout)["decision"], "deny")
+        p_aw_ro = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+        })
+        self.assertEqual(json.loads(p_aw_ro.stdout)["decision"], "allow")
+
+        # 3. Quoted shell wrappers, no-space >A.java, perl/ruby/bash -c
+        self._write_json("config.json", {"idleEditMaxLines": 0, "blockIdleBranching": True})
+        self._write_json("state.json", {"phase": "IDLE", "idleEditedLines": 0})
+        for cmd in (
+            'sh -c "rm -f .vericode/locks.json"',
+            "python3 -c \"open('src/main/java/com/acme/A.java','w').write('x')\"",
+            "echo x >src/main/java/com/acme/A.java",
+            "perl -e 'open F, \">src/main/java/com/acme/A.java\"'",
+        ):
+            p = self._run_hook(["pre-tool"], {
+                "cwd": self.ws,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            })
+            self.assertEqual(json.loads(p.stdout)["decision"], "deny", f"Expected deny for: {cmd}")
+
+        # 4. emit_on_prompt agy injectSteps
+        self._write_json("state.json", {"activeCapsuleId": "Cap1", "phase": "AWAITING_HUMAN"})
+        p_prompt = self._run_hook(["on-prompt"], {
+            "hookEventName": "PreInvocation",
+            "invocationNum": 1,
+            "cwd": self.ws,
+            "lastUserInput": "unlock",
+        })
+        out_prompt = json.loads(p_prompt.stdout)
+        self.assertIn("injectSteps", out_prompt)
+        self.assertIn("systemMessage", out_prompt["injectSteps"][0])
+
+        # 5. Symlink FooTest.java -> Foo.java caught in IDLE + ReplacementContent/TargetContent
+        real_java = os.path.join(self.ws, "src", "main", "java", "com", "acme", "Foo.java")
+        with open(real_java, "w", encoding="utf-8") as f:
+            f.write("class Foo {}\n")
+        sym_test = os.path.join(self.ws, "src", "main", "java", "com", "acme", "FooTest.java")
+        os.symlink(real_java, sym_test)
+        self._write_json("config.json", {"idleEditMaxLines": 5, "blockIdleBranching": True})
+        self._write_json("state.json", {"phase": "IDLE", "idleEditedLines": 0})
+        p_sym_idle = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {
+                "name": "replace_file_content",
+                "args": {
+                    "TargetFile": "src/main/java/com/acme/FooTest.java",
+                    "TargetContent": "class Foo {\n}",
+                    "ReplacementContent": "class Foo {\n  int a = 1;\n  int b = 2;\n}",
+                },
+            },
+        })
+        self.assertEqual(json.loads(p_sym_idle.stdout)["decision"], "allow")
+        self.assertEqual(self._read_json("state.json")["idleEditedLines"], 2)
+
+        # 7. apply_patch *** Move to: and notebook_path
+        self._write_json("state.json", {
+            "activeCapsuleId": "Cap1",
+            "phase": "LOCKED_IMPL",
+            "targetClassFile": "src/main/java/com/acme/Cap1.java",
+        })
+        p_move = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "apply_patch", "args": {"input": "*** Begin Patch\n*** Move to: src/main/java/com/acme/Other.java\n*** End Patch"}},
+        })
+        self.assertEqual(json.loads(p_move.stdout)["decision"], "deny")
+        p_nb = self._run_hook(["pre-tool"], {
+            "cwd": self.ws,
+            "toolCall": {"name": "NotebookEdit", "args": {"notebook_path": "other.ipynb"}},
+        })
+        self.assertEqual(json.loads(p_nb.stdout)["decision"], "deny")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,17 +9,23 @@ if [ "${1:-}" = "hook" ]; then
 fi
 
 resolve_java() {
+  if [ -n "${VERICODE_JAVA_HOME:-}" ] && [ -x "${VERICODE_JAVA_HOME}/bin/java" ]; then
+    printf '%s\n' "${VERICODE_JAVA_HOME}/bin/java"
+    return 0
+  fi
   for candidate in \
-    "${VERICODE_JAVA_HOME:-}/bin/java" \
     "/usr/lib/jvm/java-21-temurin-jdk/bin/java" \
-    "/usr/lib/jvm/java-21-openjdk/bin/java" \
-    "${JAVA_HOME:-}/bin/java"
+    "/usr/lib/jvm/java-21-openjdk/bin/java"
   do
-    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+    if [ -x "$candidate" ]; then
       printf '%s\n' "$candidate"
       return 0
     fi
   done
+  if [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/java" ]; then
+    printf '%s\n' "${JAVA_HOME}/bin/java"
+    return 0
+  fi
   if command -v java >/dev/null 2>&1; then
     command -v java
     return 0

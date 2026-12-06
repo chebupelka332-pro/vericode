@@ -14,24 +14,16 @@
     ],
     "Stop": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./bin/vericode-hook on-stop",
-            "timeout": 5
-          }
-        ]
+        "type": "command",
+        "command": "python3 ./bin/vericode-hook on-stop",
+        "timeout": 5
       }
     ],
     "PreInvocation": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./bin/vericode-hook on-prompt",
-            "timeout": 5
-          }
-        ]
+        "type": "command",
+        "command": "python3 ./bin/vericode-hook on-prompt",
+        "timeout": 5
       }
     ]
   }

@@ -33,7 +33,10 @@ def _re():
 def _patch_file_re():
     global _PATCH_FILE_RE
     if _PATCH_FILE_RE is None:
-        _PATCH_FILE_RE = _re().compile(r"^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+?)\s*$", _re().MULTILINE)
+        _PATCH_FILE_RE = _re().compile(
+            r"^\*\*\*\s+(?:Update\s+File|Add\s+File|Delete\s+File|Move\s+to):\s+(.+?)\s*$",
+            _re().MULTILINE,
+        )
     return _PATCH_FILE_RE
 
 
@@ -181,7 +184,7 @@ def extract_tool_info(payload):
 
 def extract_target_paths(ws_root, tool_name, args):
     paths = []
-    for key in ("Path", "file_path", "filePath", "path", "TargetFile", "target_file"):
+    for key in ("Path", "file_path", "filePath", "path", "TargetFile", "target_file", "notebook_path"):
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             paths.append(val.strip())
@@ -212,9 +215,9 @@ def _diff_added_lines(old_text, new_text):
 def extract_added_text(tool_name, args):
     added_lines = []
 
-    if any(k in args for k in ("Replacement", "new_string", "NewText")):
-        new_val = args.get("Replacement") or args.get("new_string") or args.get("NewText") or ""
-        old_val = args.get("Target") or args.get("old_string") or args.get("OldText") or ""
+    if any(k in args for k in ("Replacement", "ReplacementContent", "new_string", "NewText")):
+        new_val = args.get("Replacement") or args.get("ReplacementContent") or args.get("new_string") or args.get("NewText") or ""
+        old_val = args.get("Target") or args.get("TargetContent") or args.get("old_string") or args.get("OldText") or ""
         if isinstance(new_val, str) and new_val:
             added_lines.extend(_diff_added_lines(old_val if isinstance(old_val, str) else "", new_val))
     else:
@@ -249,7 +252,7 @@ def extract_shell_tokens(cmd):
     tokens = []
     for a, b, c in raw_tokens:
         tok = a or b or c
-        for part in re_mod.split(r"[=<>|;&]+", tok):
+        for part in re_mod.split(r"[\s=<>|;&'\"(),]+", tok):
             part = part.strip(" '\",;()")
             if part:
                 tokens.append(part)
@@ -316,7 +319,10 @@ def emit_on_prompt(host, message=None):
         sys.exit(0)
     out = {}
     if message:
-        out["systemMessage"] = message
+        if host == "agy":
+            out["injectSteps"] = [{"systemMessage": {"systemMessage": message}}]
+        else:
+            out["systemMessage"] = message
     sys.stdout.write(json.dumps(out) + "\n")
     sys.exit(0)
 
@@ -391,6 +397,10 @@ def _check_shell_command(host, cmd, ws_root, vericode_dir, config, state, locks,
     if not isinstance(cmd, str) or not cmd.strip():
         return
     re_mod = _re()
+    is_mutating = bool(_mutating_shell_re().search(cmd))
+    if phase == "AWAITING_HUMAN" and is_mutating:
+        emit_pre_tool(host, False, "AWAITING_HUMAN: mutating shell commands are blocked until human unlock.")
+
     has_active_locks = phase in ("LOCKED_IMPL", "WIRING") or bool((locks.get("capsules") or {}))
     if has_active_locks:
         if re_mod.search(r"\bgit\s+(?:reset\s+--hard|clean\b)", cmd):
@@ -398,7 +408,10 @@ def _check_shell_command(host, cmd, ws_root, vericode_dir, config, state, locks,
         if re_mod.search(r"\bgit\s+(?:checkout|restore)\b(?:\s+--)?\s+(?:\.|all\b|-A\b|\*)", cmd):
             emit_pre_tool(host, False, "Blanket git checkout/restore is forbidden while locks are active.")
 
-    redir_targets = re_mod.findall(r"(?:>>?(?![&])|\btee(?:\s+-a)?)\s+([^\s;|&]+)", cmd)
+    if is_mutating and vericode_dir and ".vericode" in cmd:
+        emit_pre_tool(host, False, "Shell mutation referencing .vericode/ is forbidden.")
+
+    redir_targets = re_mod.findall(r"(?:>>?(?![&])\s*|\btee(?:\s+-a)?\s+)([^\s;|&]+)", cmd)
     for rt in redir_targets:
         rt_clean = rt.strip("'\"")
         if rt_clean == "/dev/null" or rt_clean.startswith("/tmp/"):
@@ -408,23 +421,22 @@ def _check_shell_command(host, cmd, ws_root, vericode_dir, config, state, locks,
             emit_pre_tool(host, False, f"Shell redirection to .vericode/ is forbidden: {rt_clean}")
         if phase == "LOCKED_IMPL" and rt_real != target_class_real:
             emit_pre_tool(host, False, f"Shell redirection to '{rt_clean}' is forbidden in LOCKED_IMPL.")
-        if phase in ("IDLE", "CERTIFIED") and vericode_dir and config.get("idleEditMaxLines", 20) == 0 and rt_clean.endswith(".java"):
+        if phase in ("IDLE", "CERTIFIED") and vericode_dir and config.get("idleEditMaxLines", 20) == 0 and rt_real and rt_real.endswith(".java"):
             emit_pre_tool(host, False, f"Shell redirection to .java file '{rt_clean}' is forbidden when idleEditMaxLines=0.")
 
-    if re_mod.search(r"\b(?:python3?|node)\s+-(?:c|e)\b", cmd):
-        if vericode_dir and ".vericode" in cmd:
-            emit_pre_tool(host, False, "Inline script referencing .vericode/ is forbidden.")
+    if re_mod.search(r"\b(?:python3?|node|perl|ruby|sh|bash)\s+-(?:c|e)\b", cmd):
         if phase == "LOCKED_IMPL":
             if not re_mod.search(r"(?:/tmp/|/dev/null)", cmd):
                 emit_pre_tool(host, False, "Inline script execution in LOCKED_IMPL is forbidden unless strictly scoped to /tmp/ or /dev/null.")
         if phase in ("IDLE", "CERTIFIED") and vericode_dir and config.get("idleEditMaxLines", 20) == 0 and ".java" in cmd:
             emit_pre_tool(host, False, "Inline script targeting .java is forbidden when idleEditMaxLines=0.")
 
-    if _mutating_shell_re().search(cmd):
+    if is_mutating:
         all_locked = _collect_locked_reals(ws_root, state, locks)
         if phase == "WIRING" and target_class_real:
             all_locked.add(target_class_real)
         locked_basenames = {os.path.basename(p) for p in all_locked if p}
+        idle_zero = phase in ("IDLE", "CERTIFIED") and vericode_dir and config.get("idleEditMaxLines", 20) == 0
         for tok in extract_shell_tokens(cmd):
             if "/" not in tok and "." not in tok:
                 continue
@@ -442,6 +454,8 @@ def _check_shell_command(host, cmd, ws_root, vericode_dir, config, state, locks,
                 emit_pre_tool(host, False, f"LOCKED_IMPL forbids mutating '{tok}'; only '{state.get('targetClassFile')}' may be edited.")
             if phase == "WIRING" and (tok_real == target_class_real or tok_real in locked_paths_real):
                 emit_pre_tool(host, False, f"WIRING forbids mutating locked file '{tok}'.")
+            if idle_zero and tok_real.endswith(".java") and not tok_real.endswith(("Test.java", "Tests.java")):
+                emit_pre_tool(host, False, f"Shell mutation of .java file '{tok}' is forbidden when idleEditMaxLines=0.")
 
 
 def handle_pre_tool(host, payload, ws_root, vericode_dir):
@@ -466,16 +480,26 @@ def handle_pre_tool(host, payload, ws_root, vericode_dir):
         emit_pre_tool(host, True)
 
     targets = extract_target_paths(ws_root, tool_name, args)
-    if not targets and tool_name not in WRITE_TOOLS:
-        emit_pre_tool(host, True)
+    if not targets:
+        if tool_name in WRITE_TOOLS and phase in ("LOCKED_IMPL", "AWAITING_HUMAN"):
+            emit_pre_tool(host, False, f"{phase}: write tool '{tool_name}' with no resolvable target path is denied.")
+        if tool_name not in WRITE_TOOLS:
+            emit_pre_tool(host, True)
 
+    idle_delta = 0
     for raw_path, target_real in targets:
         if vericode_dir:
             deny_reason = check_permanent_locks(ws_root, vericode_dir, state, locks, target_real)
             if deny_reason:
                 emit_pre_tool(host, False, deny_reason)
 
-        if phase == "LOCKED_IMPL":
+        if phase == "AWAITING_HUMAN":
+            emit_pre_tool(
+                host,
+                False,
+                "AWAITING_HUMAN: file writes are blocked until human unlock.",
+            )
+        elif phase == "LOCKED_IMPL":
             if not target_class_real or target_real != target_class_real:
                 emit_pre_tool(
                     host,
@@ -491,7 +515,7 @@ def handle_pre_tool(host, payload, ws_root, vericode_dir):
                 )
         elif phase in ("IDLE", "CERTIFIED"):
             enforce_idle = vericode_dir is not None or os.environ.get("VERICODE_ENFORCE_UNINITIALIZED") == "1"
-            if enforce_idle and raw_path.endswith(".java") and not raw_path.endswith(("Test.java", "Tests.java")):
+            if enforce_idle and target_real.endswith(".java") and not target_real.endswith(("Test.java", "Tests.java")):
                 max_lines = config.get("idleEditMaxLines", 20)
                 block_branching = config.get("blockIdleBranching", True)
                 if max_lines == 0:
@@ -509,15 +533,18 @@ def handle_pre_tool(host, payload, ws_root, vericode_dir):
                             "IDLE edit adds branching (if/switch/for/while) with blockIdleBranching=true; create a Task Passport via vericode_slice.",
                         )
                     current_lines = int(state.get("idleEditedLines", 0) or 0)
-                    if current_lines + new_lines > max_lines:
+                    if current_lines + idle_delta + new_lines > max_lines:
                         emit_pre_tool(
                             host,
                             False,
-                            f"IDLE edit budget exceeded ({current_lines} + {new_lines} > {max_lines}); create a Task Passport via vericode_slice.",
+                            f"IDLE edit budget exceeded ({current_lines} + {idle_delta + new_lines} > {max_lines}); create a Task Passport via vericode_slice.",
                         )
-                    if vericode_dir and new_lines > 0:
-                        state["idleEditedLines"] = current_lines + new_lines
-                        save_json_atomic(os.path.join(vericode_dir, "state.json"), state)
+                    idle_delta += new_lines
+
+    if vericode_dir and idle_delta > 0:
+        state.setdefault("phase", "IDLE")
+        state["idleEditedLines"] = int(state.get("idleEditedLines", 0) or 0) + idle_delta
+        save_json_atomic(os.path.join(vericode_dir, "state.json"), state)
 
     emit_pre_tool(host, True)
 
