@@ -3,6 +3,7 @@ package io.vericode.core.vault;
 import com.fasterxml.jackson.core.type.TypeReference;
 import io.vericode.core.workspace.ProjectWorkspaceManager;
 import io.vericode.spi.model.PassportYamlIO;
+import io.vericode.spi.model.ProjectState.TaskPhase;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -32,6 +33,7 @@ public final class SnapshotVault {
 
     private static final String FILES_DIR = "files";
     private static final String MANIFEST_FILE = "manifest.json";
+    private static final String ACTIVE_WORKSPACES_FILE = "active-workspaces.json";
     private static final TypeReference<LinkedHashMap<String, String>> MANIFEST_TYPE = new TypeReference<>() {};
 
     private final Path vaultBaseDir;
@@ -44,6 +46,50 @@ public final class SnapshotVault {
         this.vaultBaseDir = Objects.requireNonNull(vaultBaseDir, "vaultBaseDir must not be null")
                 .toAbsolutePath()
                 .normalize();
+    }
+
+    public Path vaultBaseDir() {
+        return vaultBaseDir;
+    }
+
+    public synchronized List<Path> activeWorkspacePaths() {
+        Path registryPath = vaultBaseDir.resolve(ACTIVE_WORKSPACES_FILE);
+        Map<String, String> registry = readActiveWorkspacesMap(registryPath);
+        if (registry.isEmpty()) {
+            return List.of();
+        }
+        List<Path> paths = new ArrayList<>(registry.size());
+        for (String key : registry.keySet()) {
+            if (key != null && !key.isBlank()) {
+                paths.add(Path.of(key).toAbsolutePath().normalize());
+            }
+        }
+        return List.copyOf(paths);
+    }
+
+    public synchronized void updateActiveWorkspace(Path workspaceRoot, TaskPhase phase) {
+        if (workspaceRoot == null || phase == null) {
+            return;
+        }
+        try {
+            String key = realWorkspaceRoot(workspaceRoot).toString();
+            Path registryPath = vaultBaseDir.resolve(ACTIVE_WORKSPACES_FILE);
+            Map<String, String> registry = readActiveWorkspacesMap(registryPath);
+            boolean changed;
+            if (phase == TaskPhase.IDLE || phase == TaskPhase.CERTIFIED) {
+                changed = registry.remove(key) != null;
+            } else {
+                String nextPhase = phase.name();
+                changed = !nextPhase.equals(registry.get(key));
+                if (changed) {
+                    registry.put(key, nextPhase);
+                }
+            }
+            if (changed) {
+                writeActiveWorkspacesMapAtomically(registryPath, registry);
+            }
+        } catch (IOException | RuntimeException ignored) {
+        }
     }
 
     public static Path defaultVaultBaseDir() {
@@ -296,6 +342,35 @@ public final class SnapshotVault {
             }
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to restore file from vault: " + targetFile, e);
+        }
+    }
+
+    private Map<String, String> readActiveWorkspacesMap(Path registryPath) {
+        if (!Files.isRegularFile(registryPath)) {
+            return new LinkedHashMap<>();
+        }
+        try {
+            Map<String, String> loaded = PassportYamlIO.jsonMapper().readValue(registryPath.toFile(), MANIFEST_TYPE);
+            return loaded == null ? new LinkedHashMap<>() : new LinkedHashMap<>(loaded);
+        } catch (IOException | RuntimeException ignored) {
+            return new LinkedHashMap<>();
+        }
+    }
+
+    private void writeActiveWorkspacesMapAtomically(Path registryPath, Map<String, String> registry) throws IOException {
+        Files.createDirectories(vaultBaseDir);
+        Path tempFile = Files.createTempFile(vaultBaseDir, ".active-workspaces-", ".tmp");
+        try {
+            PassportYamlIO.jsonMapper()
+                    .writerWithDefaultPrettyPrinter()
+                    .writeValue(tempFile.toFile(), registry);
+            try {
+                Files.move(tempFile, registryPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException ignored) {
+                Files.move(tempFile, registryPath, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(tempFile);
         }
     }
 

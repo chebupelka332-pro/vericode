@@ -24,18 +24,26 @@ import io.vericode.spi.model.VerificationModels.ViolationItem;
 import io.vericode.spi.model.VerificationModels.WiringReport;
 
 import java.io.IOException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.stream.Stream;
 
 public class JavaLanguageDriver implements LanguageDriver {
 
+    private static final int FALLBACK_MAX_DIRS = 250;
+    private static final int FALLBACK_SRC_MAX_DEPTH = 3;
+    private static final int NESTED_MARKER_MAX_DEPTH = 4;
     private static final Set<String> SKIPPED_DIRS = Set.of(
-            ".git", ".vericode", "target", "build", "node_modules", ".gradle", ".idea", ".agents");
+            ".git", ".vericode", ".agents", "target", "build", "node_modules",
+            ".gradle", ".idea", ".cache", ".local", ".nvm", ".cargo", ".npm", ".m2", "Apps");
+    private static final List<String> PROJECT_MARKER_FILES = List.of(
+            "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts");
 
     private final BuildClasspathResolver classpathResolver;
     private final SpoonGraphIndexer graphIndexer;
@@ -69,19 +77,18 @@ public class JavaLanguageDriver implements LanguageDriver {
             return false;
         }
         Path root = workspaceRoot.toAbsolutePath().normalize();
-        if (Files.isRegularFile(root.resolve("pom.xml"))
-                || Files.isRegularFile(root.resolve("build.gradle"))
-                || Files.isRegularFile(root.resolve("build.gradle.kts"))
-                || Files.isDirectory(root.resolve("src/main/java"))) {
+        for (String marker : PROJECT_MARKER_FILES) {
+            if (Files.isRegularFile(root.resolve(marker))) {
+                return true;
+            }
+        }
+        if (Files.isDirectory(root.resolve("src/main/java"))) {
             return true;
         }
-        try (Stream<Path> walk = Files.walk(root, 6)) {
-            return walk.filter(Files::isRegularFile)
-                    .filter(p -> !isSkipped(root, p))
-                    .anyMatch(p -> p.getFileName().toString().endsWith(".java"));
-        } catch (IOException e) {
+        if (!hasJavaDirectlyOrUnderSrc(root)) {
             return false;
         }
+        return !hasNestedSubprojectMarkers(root);
     }
 
     @Override
@@ -316,10 +323,99 @@ public class JavaLanguageDriver implements LanguageDriver {
         );
     }
 
-    private static boolean isSkipped(Path root, Path file) {
-        Path relative = root.relativize(file);
-        for (int i = 0; i < relative.getNameCount() - 1; i++) {
-            if (SKIPPED_DIRS.contains(relative.getName(i).toString())) {
+    private static boolean hasJavaDirectlyOrUnderSrc(Path root) {
+        try (DirectoryStream<Path> direct = Files.newDirectoryStream(root)) {
+            for (Path entry : direct) {
+                if (!Files.isSymbolicLink(entry)
+                        && Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)
+                        && entry.getFileName().toString().endsWith(".java")) {
+                    return true;
+                }
+            }
+        } catch (IOException | SecurityException e) {
+            return false;
+        }
+        Path srcDir = root.resolve("src");
+        if (!Files.isDirectory(srcDir, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(srcDir)) {
+            return false;
+        }
+        record DirDepth(Path dir, int depth) {}
+        ArrayDeque<DirDepth> queue = new ArrayDeque<>();
+        queue.add(new DirDepth(srcDir, 0));
+        int visited = 0;
+        while (!queue.isEmpty() && visited < FALLBACK_MAX_DIRS) {
+            DirDepth current = queue.poll();
+            if (current.depth() >= FALLBACK_SRC_MAX_DEPTH) {
+                continue;
+            }
+            try (DirectoryStream<Path> entries = Files.newDirectoryStream(current.dir())) {
+                for (Path entry : entries) {
+                    if (Files.isSymbolicLink(entry)) {
+                        continue;
+                    }
+                    if (Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS)) {
+                        if (entry.getFileName().toString().endsWith(".java")) {
+                            return true;
+                        }
+                    } else if (Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) {
+                        String name = entry.getFileName().toString();
+                        if (!name.startsWith(".") && !SKIPPED_DIRS.contains(name)) {
+                            visited++;
+                            if (visited >= FALLBACK_MAX_DIRS) {
+                                break;
+                            }
+                            queue.add(new DirDepth(entry, current.depth() + 1));
+                        }
+                    }
+                }
+            } catch (IOException | SecurityException ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasNestedSubprojectMarkers(Path root) {
+        record DirDepth(Path dir, int depth) {}
+        ArrayDeque<DirDepth> queue = new ArrayDeque<>();
+        queue.add(new DirDepth(root, 0));
+        int visited = 0;
+        while (!queue.isEmpty() && visited < FALLBACK_MAX_DIRS) {
+            DirDepth current = queue.poll();
+            if (current.depth() >= NESTED_MARKER_MAX_DEPTH) {
+                continue;
+            }
+            try (DirectoryStream<Path> entries = Files.newDirectoryStream(current.dir())) {
+                for (Path entry : entries) {
+                    if (Files.isSymbolicLink(entry) || !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) {
+                        continue;
+                    }
+                    String name = entry.getFileName().toString();
+                    if (name.startsWith(".") || SKIPPED_DIRS.contains(name)) {
+                        continue;
+                    }
+                    visited++;
+                    if (hasChildProjectMarker(entry)) {
+                        return true;
+                    }
+                    if (visited >= FALLBACK_MAX_DIRS) {
+                        break;
+                    }
+                    if (current.depth() + 1 < NESTED_MARKER_MAX_DEPTH) {
+                        queue.add(new DirDepth(entry, current.depth() + 1));
+                    }
+                }
+            } catch (IOException | SecurityException ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasChildProjectMarker(Path dir) {
+        if (Files.exists(dir.resolve(".git"), LinkOption.NOFOLLOW_LINKS)) {
+            return true;
+        }
+        for (String marker : PROJECT_MARKER_FILES) {
+            if (Files.isRegularFile(dir.resolve(marker))) {
                 return true;
             }
         }

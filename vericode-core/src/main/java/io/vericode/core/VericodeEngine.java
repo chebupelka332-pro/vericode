@@ -6,6 +6,9 @@ import io.vericode.core.matrix.MatrixDiffer;
 import io.vericode.core.vault.SnapshotVault;
 import io.vericode.core.workspace.ProjectWorkspaceManager;
 import io.vericode.spi.LanguageDriver;
+import io.vericode.spi.model.GraphModels.GraphEdge;
+import io.vericode.spi.model.GraphModels.GraphNode;
+import io.vericode.spi.model.GraphModels.PassportNodeSummary;
 import io.vericode.spi.model.GraphModels.SliceResult;
 import io.vericode.spi.model.MatrixModels.FormalizerAnswer;
 import io.vericode.spi.model.MatrixModels.MatrixDiffResult;
@@ -28,14 +31,19 @@ import io.vericode.spi.model.VerificationModels.WiringReport;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -48,6 +56,16 @@ import java.util.stream.Stream;
 public final class VericodeEngine {
 
     private static final int DEFAULT_PBT_TRIES = 500;
+    private static final int DISCOVER_MAX_DEPTH = 4;
+    private static final int DISCOVER_MAX_DIRS = 300;
+    private static final int MAX_MULTI_SLICE_WORKSPACES = 10;
+    private static final int CHARS_PER_TOKEN = 4;
+    private static final Set<String> DISCOVER_SKIPPED_DIRS = Set.of(
+            ".git", ".vericode", ".agents", "build", "target", "node_modules",
+            ".gradle", ".idea", ".cache", ".local", ".nvm", ".cargo", ".npm", ".m2", "Apps",
+            "Desktop", "Downloads", "Documents", "Pictures", "Videos", "Music",
+            "Public", "Templates", "snap", "go", "Library", "Applications"
+    );
 
     private final List<LanguageDriver> drivers;
     private final ProjectWorkspaceManager workspaceManager;
@@ -86,19 +104,81 @@ public final class VericodeEngine {
                 totalNodes = store.countNodes();
             }
         }
-        return new EngineStatus(config.mode(), state, indexedFiles, totalNodes, locks.capsules().size(), driverId);
+        List<String> discoveredWorkspaces = List.of();
+        if (driverId == null) {
+            Path absRoot = workspaceRoot.toAbsolutePath().normalize();
+            discoveredWorkspaces = discoverChildWorkspaces(absRoot).stream()
+                    .map(child -> toSlashRelative(absRoot, child))
+                    .sorted()
+                    .toList();
+        }
+        return new EngineStatus(
+                config.mode(),
+                state,
+                indexedFiles,
+                totalNodes,
+                locks.capsules().size(),
+                driverId,
+                discoveredWorkspaces
+        );
+    }
+
+    public List<Path> discoverChildWorkspaces(Path root) {
+        if (root == null || !Files.isDirectory(root)) {
+            return List.of();
+        }
+        Path absRoot = root.toAbsolutePath().normalize();
+        record DirDepth(Path dir, int depth) {}
+        List<Path> discovered = new ArrayList<>();
+        ArrayDeque<DirDepth> queue = new ArrayDeque<>();
+        queue.add(new DirDepth(absRoot, 0));
+        int visitedDirs = 0;
+
+        while (!queue.isEmpty() && visitedDirs < DISCOVER_MAX_DIRS) {
+            DirDepth current = queue.poll();
+            if (current.depth() >= DISCOVER_MAX_DEPTH) {
+                continue;
+            }
+            for (Path child : listSortedSubdirectories(current.dir())) {
+                if (visitedDirs >= DISCOVER_MAX_DIRS) {
+                    break;
+                }
+                visitedDirs++;
+                if (findSupportingDriver(child).isPresent()) {
+                    discovered.add(child);
+                } else if (current.depth() + 1 < DISCOVER_MAX_DEPTH) {
+                    queue.add(new DirDepth(child, current.depth() + 1));
+                }
+            }
+        }
+        discovered.sort(Comparator.comparing(child -> toSlashRelative(absRoot, child)));
+        return List.copyOf(discovered);
     }
 
     public SliceResult slice(Path workspaceRoot, String query, int depth, int maxTokens) {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
-        VericodeConfig config = workspaceManager.initIfMissing(workspaceRoot);
-        LocksRegistry locks = workspaceManager.readLocks(workspaceRoot);
-        LanguageDriver driver = requireDriver(workspaceRoot);
-
-        try (SqliteGraphStore store = new SqliteGraphStore(workspaceRoot)) {
-            store.syncIncremental(workspaceRoot, driver, config, locks);
-            return store.slice(query, depth, maxTokens);
+        Optional<LanguageDriver> directDriver = findSupportingDriver(workspaceRoot);
+        if (directDriver.isPresent()) {
+            return sliceSingleWorkspace(workspaceRoot, directDriver.get(), query, depth, maxTokens);
         }
+
+        List<Path> children = discoverChildWorkspaces(workspaceRoot);
+        if (children.isEmpty()) {
+            return new SliceResult(
+                    query,
+                    0,
+                    List.of(),
+                    List.of(),
+                    List.of(),
+                    "No supported workspace found under " + workspaceRoot
+                            + ". Pass workspaceRoot pointing directly to a Java project directory (with pom.xml, build.gradle, or src/main/java)."
+            );
+        }
+        if (children.size() == 1) {
+            Path onlyChild = children.get(0);
+            return sliceSingleWorkspace(onlyChild, requireDriver(onlyChild), query, depth, maxTokens);
+        }
+        return sliceMultipleWorkspaces(workspaceRoot, children, query, depth, maxTokens);
     }
 
     public MatrixDiffResult diffMatrix(
@@ -112,9 +192,11 @@ public final class VericodeEngine {
     public SpecValidationResult lockSpec(Path workspaceRoot, String capsuleId) {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
         ProjectWorkspaceManager.validateCapsuleId(capsuleId);
-        VericodeConfig config = workspaceManager.initIfMissing(workspaceRoot);
-        TaskState state = workspaceManager.readState(workspaceRoot);
-        LocksRegistry locks = workspaceManager.readLocks(workspaceRoot);
+        Path effectiveRoot = resolveWorkspaceForCapsule(workspaceRoot, capsuleId);
+        LanguageDriver driver = requireDriver(effectiveRoot);
+        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot);
+        TaskState state = workspaceManager.readState(effectiveRoot);
+        LocksRegistry locks = workspaceManager.readLocks(effectiveRoot);
 
         if (state.phase() == TaskPhase.LOCKED_IMPL
                 || state.phase() == TaskPhase.WIRING
@@ -150,9 +232,7 @@ public final class VericodeEngine {
                     ))
             );
         }
-        LanguageDriver driver = requireDriver(workspaceRoot);
-
-        Path specFile = workspaceManager.specFile(workspaceRoot, capsuleId);
+        Path specFile = workspaceManager.specFile(effectiveRoot, capsuleId);
         if (!Files.isRegularFile(specFile)) {
             return new SpecValidationResult(
                     VerifyStatus.FAILED,
@@ -169,7 +249,7 @@ public final class VericodeEngine {
                     ))
             );
         }
-        Path checkFile = workspaceManager.harnessFile(workspaceRoot, capsuleId);
+        Path checkFile = workspaceManager.harnessFile(effectiveRoot, capsuleId);
         if (!Files.isRegularFile(checkFile)) {
             return new SpecValidationResult(
                     VerifyStatus.FAILED,
@@ -188,15 +268,15 @@ public final class VericodeEngine {
         }
 
         PassportSpec spec = PassportYamlIO.read(specFile);
-        SpecValidationResult validation = driver.validateAndCompileSpec(workspaceRoot, config, spec, checkFile);
+        SpecValidationResult validation = driver.validateAndCompileSpec(effectiveRoot, config, spec, checkFile);
         if (validation.status() == VerifyStatus.FAILED) {
             return validation;
         }
 
-        String normTargetClassFile = normalizeOptionalPath(workspaceRoot, validation.targetClassRelativePath());
-        Set<String> protectedPaths = collectProtectedPaths(workspaceRoot, config, spec, capsuleId, validation, normTargetClassFile);
+        String normTargetClassFile = normalizeOptionalPath(effectiveRoot, validation.targetClassRelativePath());
+        Set<String> protectedPaths = collectProtectedPaths(effectiveRoot, config, spec, capsuleId, validation, normTargetClassFile);
 
-        vault.snapshotFiles(workspaceRoot, capsuleId, protectedPaths);
+        vault.snapshotFiles(effectiveRoot, capsuleId, protectedPaths);
 
         int maxAttempts = config.maxVerifyAttempts() > 0 ? config.maxVerifyAttempts() : 3;
         TaskState lockedState = new TaskState(
@@ -211,17 +291,18 @@ public final class VericodeEngine {
                 List.copyOf(protectedPaths),
                 null
         );
-        workspaceManager.writeState(workspaceRoot, lockedState);
+        persistState(effectiveRoot, lockedState);
         return validation;
     }
 
     public VerificationReport verify(Path workspaceRoot, String capsuleId) {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
         ProjectWorkspaceManager.validateCapsuleId(capsuleId);
-        VericodeConfig config = workspaceManager.initIfMissing(workspaceRoot);
-        TaskState state = workspaceManager.readState(workspaceRoot);
-        LocksRegistry locks = workspaceManager.readLocks(workspaceRoot);
-        LanguageDriver driver = requireDriver(workspaceRoot);
+        Path effectiveRoot = resolveWorkspaceForCapsule(workspaceRoot, capsuleId);
+        LanguageDriver driver = requireDriver(effectiveRoot);
+        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot);
+        TaskState state = workspaceManager.readState(effectiveRoot);
+        LocksRegistry locks = workspaceManager.readLocks(effectiveRoot);
 
         int maxAttempts = resolveMaxAttempts(state, config);
         if (state.phase() != TaskPhase.LOCKED_IMPL || !capsuleId.equals(state.activeCapsuleId())) {
@@ -247,7 +328,7 @@ public final class VericodeEngine {
             );
         }
 
-        List<String> restored = checkTamper(workspaceRoot, capsuleId, state, locks);
+        List<String> restored = checkTamper(effectiveRoot, capsuleId, state, locks);
         if (!restored.isEmpty()) {
             int nextAttempt = state.attempt() + 1;
             boolean escalate = nextAttempt >= maxAttempts;
@@ -263,7 +344,7 @@ public final class VericodeEngine {
                     state.lockedPaths(),
                     escalate ? "ESCALATED_MAX_ATTEMPTS" : state.awaitingReason()
             );
-            workspaceManager.writeState(workspaceRoot, updated);
+            persistState(effectiveRoot, updated);
             return new VerificationReport(
                     VerifyStatus.FAILED,
                     nextAttempt,
@@ -275,10 +356,10 @@ public final class VericodeEngine {
             );
         }
 
-        PassportSpec spec = PassportYamlIO.read(workspaceManager.specFile(workspaceRoot, capsuleId));
-        Path checkFile = workspaceManager.harnessFile(workspaceRoot, capsuleId);
+        PassportSpec spec = PassportYamlIO.read(workspaceManager.specFile(effectiveRoot, capsuleId));
+        Path checkFile = workspaceManager.harnessFile(effectiveRoot, capsuleId);
         VerificationConfig verifyConfig = toVerificationConfig(config);
-        VerificationReport driverReport = driver.runVerification(workspaceRoot, config, spec, checkFile, verifyConfig);
+        VerificationReport driverReport = driver.runVerification(effectiveRoot, config, spec, checkFile, verifyConfig);
 
         if (driverReport.status() == VerifyStatus.FAILED) {
             int nextAttempt = state.attempt() + 1;
@@ -295,7 +376,7 @@ public final class VericodeEngine {
                     state.lockedPaths(),
                     escalate ? "ESCALATED_MAX_ATTEMPTS" : state.awaitingReason()
             );
-            workspaceManager.writeState(workspaceRoot, updated);
+            persistState(effectiveRoot, updated);
             return new VerificationReport(
                     VerifyStatus.FAILED,
                     nextAttempt,
@@ -313,8 +394,8 @@ public final class VericodeEngine {
 
         Set<String> updatedLockedPaths = new LinkedHashSet<>(state.lockedPaths());
         if (state.targetClassFile() != null && !state.targetClassFile().isBlank()) {
-            vault.addFilesToSnapshot(workspaceRoot, capsuleId, List.of(state.targetClassFile()));
-            updatedLockedPaths.add(SnapshotVault.normalizeRelativePath(workspaceRoot, state.targetClassFile()));
+            vault.addFilesToSnapshot(effectiveRoot, capsuleId, List.of(state.targetClassFile()));
+            updatedLockedPaths.add(SnapshotVault.normalizeRelativePath(effectiveRoot, state.targetClassFile()));
         }
 
         TaskState wiringState = new TaskState(
@@ -329,7 +410,7 @@ public final class VericodeEngine {
                 List.copyOf(updatedLockedPaths),
                 null
         );
-        workspaceManager.writeState(workspaceRoot, wiringState);
+        persistState(effectiveRoot, wiringState);
 
         VerificationReport passedReport = new VerificationReport(
                 VerifyStatus.PASSED,
@@ -344,12 +425,39 @@ public final class VericodeEngine {
                 driverReport.violations(),
                 List.of()
         );
-        workspaceManager.writeLastVerifyReport(workspaceRoot, capsuleId, passedReport);
+        workspaceManager.writeLastVerifyReport(effectiveRoot, capsuleId, passedReport);
         return passedReport;
     }
 
     public Map<String, VerificationReport> verifyAll(Path workspaceRoot) {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
+        if (findSupportingDriver(workspaceRoot).isPresent()) {
+            return verifyAllInWorkspace(workspaceRoot);
+        }
+        LocksRegistry rootLocks = workspaceManager.readLocks(workspaceRoot);
+        List<Path> children = discoverChildWorkspaces(workspaceRoot);
+        if (children.isEmpty()) {
+            if (rootLocks.capsules().isEmpty()) {
+                return Map.of();
+            }
+            throw new IllegalStateException("No LanguageDriver supports workspace: " + workspaceRoot);
+        }
+        Path absRoot = workspaceRoot.toAbsolutePath().normalize();
+        Map<String, VerificationReport> combined = new LinkedHashMap<>();
+        for (Path child : children) {
+            Map<String, VerificationReport> childReports = verifyAllInWorkspace(child);
+            String rel = toSlashRelative(absRoot, child);
+            for (Map.Entry<String, VerificationReport> entry : childReports.entrySet()) {
+                String key = combined.containsKey(entry.getKey())
+                        ? rel + ":" + entry.getKey()
+                        : entry.getKey();
+                combined.put(key, entry.getValue());
+            }
+        }
+        return Collections.unmodifiableMap(combined);
+    }
+
+    private Map<String, VerificationReport> verifyAllInWorkspace(Path workspaceRoot) {
         VericodeConfig config = workspaceManager.readConfig(workspaceRoot);
         LocksRegistry locks = workspaceManager.readLocks(workspaceRoot);
         if (locks.capsules().isEmpty()) {
@@ -387,10 +495,11 @@ public final class VericodeEngine {
     public WiringReport wireCheck(Path workspaceRoot, String capsuleId) {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
         ProjectWorkspaceManager.validateCapsuleId(capsuleId);
-        VericodeConfig config = workspaceManager.initIfMissing(workspaceRoot);
-        TaskState state = workspaceManager.readState(workspaceRoot);
-        LocksRegistry locks = workspaceManager.readLocks(workspaceRoot);
-        LanguageDriver driver = requireDriver(workspaceRoot);
+        Path effectiveRoot = resolveWorkspaceForCapsule(workspaceRoot, capsuleId);
+        LanguageDriver driver = requireDriver(effectiveRoot);
+        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot);
+        TaskState state = workspaceManager.readState(effectiveRoot);
+        LocksRegistry locks = workspaceManager.readLocks(effectiveRoot);
 
         if (state.phase() != TaskPhase.WIRING || !capsuleId.equals(state.activeCapsuleId())) {
             return new WiringReport(
@@ -411,7 +520,7 @@ public final class VericodeEngine {
             );
         }
 
-        List<String> restored = checkTamper(workspaceRoot, capsuleId, state, locks);
+        List<String> restored = checkTamper(effectiveRoot, capsuleId, state, locks);
         if (!restored.isEmpty()) {
             return new WiringReport(
                     VerifyStatus.FAILED,
@@ -423,20 +532,20 @@ public final class VericodeEngine {
             );
         }
 
-        PassportSpec spec = PassportYamlIO.read(workspaceManager.specFile(workspaceRoot, capsuleId));
+        PassportSpec spec = PassportYamlIO.read(workspaceManager.specFile(effectiveRoot, capsuleId));
         VerificationConfig verifyConfig = toVerificationConfig(config);
-        WiringReport driverWiring = driver.runWiringCheck(workspaceRoot, config, spec, verifyConfig);
+        WiringReport driverWiring = driver.runWiringCheck(effectiveRoot, config, spec, verifyConfig);
         if (driverWiring.status() == VerifyStatus.FAILED) {
             return driverWiring;
         }
 
-        VerificationReport lastVerify = workspaceManager.readLastVerifyReport(workspaceRoot, capsuleId)
+        VerificationReport lastVerify = workspaceManager.readLastVerifyReport(effectiveRoot, capsuleId)
                 .orElse(new VerificationReport(
                         VerifyStatus.PASSED, state.attempt(), resolveMaxAttempts(state, config),
                         null, spec.examples().size(), 0, 0, 0, 0, List.of(), List.of()
                 ));
 
-        Map<String, String> shaMap = new LinkedHashMap<>(vault.loadManifest(workspaceRoot, capsuleId));
+        Map<String, String> shaMap = new LinkedHashMap<>(vault.loadManifest(effectiveRoot, capsuleId));
         if (shaMap.isEmpty()) {
             Set<String> fallbackPaths = new LinkedHashSet<>(state.lockedPaths());
             fallbackPaths.add(ProjectWorkspaceManager.specRelativePath(capsuleId));
@@ -444,7 +553,7 @@ public final class VericodeEngine {
             if (state.targetClassFile() != null && !state.targetClassFile().isBlank()) {
                 fallbackPaths.add(state.targetClassFile());
             }
-            shaMap.putAll(vault.snapshotFiles(workspaceRoot, capsuleId, fallbackPaths));
+            shaMap.putAll(vault.snapshotFiles(effectiveRoot, capsuleId, fallbackPaths));
         }
 
         String specRel = ProjectWorkspaceManager.specRelativePath(capsuleId);
@@ -461,7 +570,7 @@ public final class VericodeEngine {
 
         Map<String, LockedCapsuleEntry> updatedCapsules = new LinkedHashMap<>(locks.capsules());
         updatedCapsules.put(capsuleId, entry);
-        workspaceManager.writeLocks(workspaceRoot, new LocksRegistry(updatedCapsules));
+        workspaceManager.writeLocks(effectiveRoot, new LocksRegistry(updatedCapsules));
 
         TaskState certifiedState = new TaskState(
                 capsuleId,
@@ -475,7 +584,7 @@ public final class VericodeEngine {
                 List.copyOf(shaMap.keySet()),
                 null
         );
-        workspaceManager.writeState(workspaceRoot, certifiedState);
+        persistState(effectiveRoot, certifiedState);
 
         String card = evidenceCardRenderer.render(spec, lastVerify, driverWiring.hostTestsRun(), shaMap);
         return new WiringReport(
@@ -490,8 +599,9 @@ public final class VericodeEngine {
 
     public TaskState requestUnlock(Path workspaceRoot, String capsuleId, String reason) {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
-        workspaceManager.initIfMissing(workspaceRoot);
-        TaskState state = workspaceManager.readState(workspaceRoot);
+        Path effectiveRoot = resolveWorkspaceForCapsule(workspaceRoot, capsuleId);
+        workspaceManager.initIfMissing(effectiveRoot);
+        TaskState state = workspaceManager.readState(effectiveRoot);
         String activeId = capsuleId != null && !capsuleId.isBlank() ? capsuleId : state.activeCapsuleId();
         TaskState updated = new TaskState(
                 activeId,
@@ -505,21 +615,22 @@ public final class VericodeEngine {
                 state.lockedPaths(),
                 reason
         );
-        workspaceManager.writeState(workspaceRoot, updated);
+        persistState(effectiveRoot, updated);
         return updated;
     }
 
     public TaskState unlock(Path workspaceRoot, String capsuleId) {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
         ProjectWorkspaceManager.validateCapsuleId(capsuleId);
-        VericodeConfig config = workspaceManager.initIfMissing(workspaceRoot);
-        TaskState state = workspaceManager.readState(workspaceRoot);
-        LocksRegistry locks = workspaceManager.readLocks(workspaceRoot);
+        Path effectiveRoot = resolveWorkspaceForCapsule(workspaceRoot, capsuleId);
+        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot);
+        TaskState state = workspaceManager.readState(effectiveRoot);
+        LocksRegistry locks = workspaceManager.readLocks(effectiveRoot);
 
         if (locks.capsules().containsKey(capsuleId)) {
             Map<String, LockedCapsuleEntry> remaining = new LinkedHashMap<>(locks.capsules());
             remaining.remove(capsuleId);
-            workspaceManager.writeLocks(workspaceRoot, new LocksRegistry(remaining));
+            workspaceManager.writeLocks(effectiveRoot, new LocksRegistry(remaining));
         }
 
         String keptTargetFile = capsuleId.equals(state.activeCapsuleId()) ? state.targetClassFile() : null;
@@ -535,7 +646,7 @@ public final class VericodeEngine {
                 List.of(),
                 null
         );
-        workspaceManager.writeState(workspaceRoot, unlocked);
+        persistState(effectiveRoot, unlocked);
         return unlocked;
     }
 
@@ -647,6 +758,237 @@ public final class VericodeEngine {
         }
     }
 
+    private void persistState(Path workspaceRoot, TaskState state) {
+        workspaceManager.writeState(workspaceRoot, state);
+        vault.updateActiveWorkspace(workspaceRoot, state.phase());
+    }
+
+    private SliceResult sliceSingleWorkspace(
+            Path workspaceRoot,
+            LanguageDriver driver,
+            String query,
+            int depth,
+            int maxTokens
+    ) {
+        VericodeConfig config = workspaceManager.initIfMissing(workspaceRoot);
+        LocksRegistry locks = workspaceManager.readLocks(workspaceRoot);
+        try (SqliteGraphStore store = new SqliteGraphStore(workspaceRoot)) {
+            store.syncIncremental(workspaceRoot, driver, config, locks);
+            return store.slice(query, depth, maxTokens);
+        }
+    }
+
+    private SliceResult sliceMultipleWorkspaces(
+            Path umbrellaRoot,
+            List<Path> children,
+            String query,
+            int depth,
+            int maxTokens
+    ) {
+        Path absRoot = umbrellaRoot.toAbsolutePath().normalize();
+        List<Path> matched = filterMatchingWorkspaces(absRoot, children, query);
+        List<Path> targets = matched.isEmpty() ? children : matched;
+        if (targets.size() > MAX_MULTI_SLICE_WORKSPACES) {
+            targets = targets.subList(0, MAX_MULTI_SLICE_WORKSPACES);
+        }
+
+        int perChildTokens = Math.max(250, maxTokens / Math.max(1, targets.size()));
+        int totalNodes = 0;
+        List<GraphNode> allNodes = new ArrayList<>();
+        List<GraphEdge> allEdges = new ArrayList<>();
+        List<PassportNodeSummary> allPassports = new ArrayList<>();
+        List<String> targetRels = new ArrayList<>();
+        List<String> childSections = new ArrayList<>();
+
+        for (Path child : targets) {
+            Optional<LanguageDriver> driver = findSupportingDriver(child);
+            if (driver.isEmpty()) {
+                continue;
+            }
+            String relPath = toSlashRelative(absRoot, child);
+            targetRels.add(relPath);
+            SliceResult childSlice = sliceSingleWorkspace(child, driver.get(), query, depth, perChildTokens);
+            totalNodes += childSlice.totalGraphNodes();
+            allNodes.addAll(childSlice.nodes());
+            allEdges.addAll(childSlice.edges());
+            allPassports.addAll(childSlice.passports());
+            childSections.add("[workspace: " + relPath + "]\n"
+                    + (childSlice.formattedContext() == null ? "" : childSlice.formattedContext()));
+        }
+
+        int maxChars = Math.max(0, maxTokens) * CHARS_PER_TOKEN;
+        String formatted = formatMultiWorkspaceContext(absRoot, query, totalNodes, targetRels, childSections, maxChars);
+        return new SliceResult(query, totalNodes, allNodes, allEdges, allPassports, formatted);
+    }
+
+    private static List<Path> filterMatchingWorkspaces(Path absRoot, List<Path> children, String query) {
+        String normalized = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
+        if (normalized.isEmpty()) {
+            return List.of();
+        }
+        List<Path> exactOrSub = new ArrayList<>();
+        for (Path child : children) {
+            String relLower = toSlashRelative(absRoot, child).toLowerCase(Locale.ROOT);
+            if (relLower.contains(normalized)) {
+                exactOrSub.add(child);
+            }
+        }
+        if (!exactOrSub.isEmpty()) {
+            return exactOrSub;
+        }
+        List<String> tokens = Arrays.stream(normalized.split("\\s+"))
+                .filter(t -> t.length() >= 2)
+                .toList();
+        if (tokens.size() <= 1) {
+            return List.of();
+        }
+        List<Path> tokenMatches = new ArrayList<>();
+        for (Path child : children) {
+            List<String> segments = Arrays.asList(toSlashRelative(absRoot, child).toLowerCase(Locale.ROOT).split("/"));
+            if (tokens.stream().anyMatch(segments::contains)) {
+                tokenMatches.add(child);
+            }
+        }
+        return tokenMatches;
+    }
+
+    private static String formatMultiWorkspaceContext(
+            Path absRoot,
+            String query,
+            int totalNodes,
+            List<String> targetRels,
+            List<String> childSections,
+            int maxChars
+    ) {
+        if (maxChars <= 0) {
+            return "";
+        }
+        String exampleRoot = targetRels.isEmpty() ? absRoot.toString() : absRoot.resolve(targetRels.get(0)).toString();
+        String header = "# Multi-workspace Slice `" + (query == null ? "" : query) + "` ("
+                + totalNodes + " nodes across " + targetRels.size() + " workspaces)\n"
+                + "Pass `workspaceRoot` (e.g. `" + exampleRoot + "`) for targeted operations.\n";
+        StringBuilder sb = new StringBuilder();
+        if (!appendBounded(sb, header, maxChars)) {
+            return sb.toString();
+        }
+        for (String section : childSections) {
+            if (!appendBounded(sb, "\n" + section + "\n", maxChars)) {
+                return sb.toString();
+            }
+        }
+        return sb.toString();
+    }
+
+    private static boolean appendBounded(StringBuilder sb, String text, int maxChars) {
+        if (sb.length() + text.length() <= maxChars) {
+            sb.append(text);
+            return true;
+        }
+        int remaining = maxChars - sb.length();
+        if (remaining > 4) {
+            sb.append(text, 0, remaining - 4).append("...\n");
+        }
+        return false;
+    }
+
+    private Path resolveWorkspaceForCapsule(Path workspaceRoot, String capsuleId) {
+        if (findSupportingDriver(workspaceRoot).isPresent()) {
+            return workspaceRoot;
+        }
+        Path canonicalRoot = canonicalPath(workspaceRoot);
+        List<Path> activeMatches = new ArrayList<>();
+        for (Path activeChild : vault.activeWorkspacePaths()) {
+            Path canonicalChild = canonicalPath(activeChild);
+            if (!canonicalChild.equals(canonicalRoot)
+                    && canonicalChild.startsWith(canonicalRoot)
+                    && Files.isDirectory(canonicalChild)
+                    && findSupportingDriver(canonicalChild).isPresent()
+                    && matchesCapsuleWorkspace(canonicalChild, capsuleId)) {
+                activeMatches.add(canonicalChild);
+            }
+        }
+        if (activeMatches.size() == 1) {
+            return activeMatches.get(0);
+        }
+        if (activeMatches.size() > 1) {
+            List<String> matchingList = activeMatches.stream().map(Path::toString).toList();
+            throw new IllegalStateException(
+                    "Capsule '" + capsuleId + "' matched multiple active workspaces: " + matchingList
+                            + ". Pass workspaceRoot pointing directly to the target project.");
+        }
+
+        Path absRoot = workspaceRoot.toAbsolutePath().normalize();
+        List<Path> children = discoverChildWorkspaces(absRoot);
+        if (children.isEmpty()) {
+            throw new IllegalStateException(
+                    "No LanguageDriver supports workspace: " + workspaceRoot
+                            + " and no supported child workspaces were discovered.");
+        }
+        List<Path> matching = new ArrayList<>();
+        for (Path child : children) {
+            if (matchesCapsuleWorkspace(child, capsuleId)) {
+                matching.add(child);
+            }
+        }
+        if (matching.size() == 1) {
+            return matching.get(0);
+        }
+        List<String> discoveredList = children.stream().map(Path::toString).toList();
+        if (matching.isEmpty()) {
+            throw new IllegalStateException(
+                    "Capsule '" + capsuleId + "' was not found in any discovered workspace under " + workspaceRoot
+                            + ". Discovered workspaces: " + discoveredList
+                            + ". Pass workspaceRoot pointing directly to the target project.");
+        }
+        List<String> matchingList = matching.stream().map(Path::toString).toList();
+        throw new IllegalStateException(
+                "Capsule '" + capsuleId + "' matched multiple workspaces: " + matchingList
+                        + ". Discovered workspaces: " + discoveredList
+                        + ". Pass workspaceRoot pointing directly to the target project.");
+    }
+
+    private boolean matchesCapsuleWorkspace(Path workspace, String capsuleId) {
+        if (capsuleId != null && !capsuleId.isBlank()) {
+            boolean hasSpec = Files.isRegularFile(workspaceManager.specFile(workspace, capsuleId));
+            TaskState childState = workspaceManager.readState(workspace);
+            return hasSpec || capsuleId.equals(childState.activeCapsuleId());
+        }
+        TaskState childState = workspaceManager.readState(workspace);
+        return childState.phase() != TaskPhase.IDLE && childState.phase() != TaskPhase.CERTIFIED;
+    }
+
+    private static Path canonicalPath(Path path) {
+        try {
+            return Files.exists(path) ? path.toRealPath() : path.toAbsolutePath().normalize();
+        } catch (IOException e) {
+            return path.toAbsolutePath().normalize();
+        }
+    }
+
+    private static List<Path> listSortedSubdirectories(Path dir) {
+        List<Path> subdirs = new ArrayList<>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
+            for (Path entry : stream) {
+                if (Files.isSymbolicLink(entry) || !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) {
+                    continue;
+                }
+                String name = entry.getFileName().toString();
+                if (name.startsWith(".") || DISCOVER_SKIPPED_DIRS.contains(name)) {
+                    continue;
+                }
+                subdirs.add(entry.toAbsolutePath().normalize());
+            }
+        } catch (IOException | SecurityException ignored) {
+            return List.of();
+        }
+        subdirs.sort(Comparator.comparing(p -> p.getFileName().toString()));
+        return subdirs;
+    }
+
+    private static String toSlashRelative(Path root, Path child) {
+        return root.relativize(child.toAbsolutePath().normalize()).toString().replace('\\', '/');
+    }
+
     private Optional<LanguageDriver> findSupportingDriver(Path workspaceRoot) {
         for (LanguageDriver driver : drivers) {
             if (driver.supportsWorkspace(workspaceRoot)) {
@@ -703,7 +1045,11 @@ public final class VericodeEngine {
             int indexedFiles,
             int totalNodes,
             int certifiedCapsules,
-            String driverId
+            String driverId,
+            List<String> discoveredWorkspaces
     ) {
+        public EngineStatus {
+            discoveredWorkspaces = discoveredWorkspaces == null ? List.of() : List.copyOf(discoveredWorkspaces);
+        }
     }
 }

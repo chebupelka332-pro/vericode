@@ -8,6 +8,7 @@ description: Implement a Java feature or fix using Vericode intent crystallizati
 Follow these steps strictly in order:
 
 1. **Slice Context (`vericode_slice`):**
+   - If running from a multi-repo umbrella root or `$HOME`, call `vericode_status()` first to discover `discoveredWorkspaces`, and pass `workspaceRoot` pointing to the target sub-project (e.g. `shift-profile/service`) on all `vericode_*` calls.
    - Call `vericode_slice(query, depth=2, maxTokens=2500)` to inspect existing capsules, `@EffectPort` interfaces, DTOs, and neighbor passports.
    - Call `vericode_status()` if you need to check the current project phase or active capsule.
 
@@ -25,7 +26,7 @@ Follow these steps strictly in order:
    - Present the clustered divergences (up to 3–5 concrete forks in plain language) to the user and ask them to decide.
 
 5. **Write Passport, Shadow Harness & Stubs, then Lock (`vericode_lock_spec`):**
-   - Write `.vericode/specs/<CapsuleId>.yaml` (capsule, targetClass, entryMethod, signature, effects, rules `R1..Rn`, examples `EX1..EXn`).
+   - Write `.vericode/specs/<CapsuleId>.yaml` **first** (capsule, targetClass, entryMethod, signature, effects, rules `R1..Rn`, examples `EX1..EXn`). Writing this file automatically transitions the target workspace from `IDLE`/`CERTIFIED` into `SPEC_DRAFT` so subsequent stub creation is not constrained by `idleEditMaxLines`.
    - Write `.vericode/harnesses/<CapsuleId>Check.java` using `jqwik` (`@Property` methods annotated `@ChecksRule("R1")`, etc.) and deterministic checks for all `examples`.
    - Create empty signature stubs (`throw new UnsupportedOperationException()`) for `targetClass`, input/output `record`s, `sealed` error types, and `@EffectPort` interfaces so `<CapsuleId>Check.java` compiles.
    - Call `vericode_lock_spec(capsuleId)` to validate compilation, rule coverage, and the Stub Failure Gate, transitioning to `LOCKED_IMPL`.

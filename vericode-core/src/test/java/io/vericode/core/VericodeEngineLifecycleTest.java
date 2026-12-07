@@ -2,6 +2,10 @@ package io.vericode.core;
 
 import io.vericode.spi.LanguageDriver;
 import io.vericode.spi.model.GraphModels.GraphDelta;
+import io.vericode.spi.model.GraphModels.GraphNode;
+import io.vericode.spi.model.GraphModels.IndexedFileDelta;
+import io.vericode.spi.model.GraphModels.NodeKind;
+import io.vericode.spi.model.GraphModels.SliceResult;
 import io.vericode.spi.model.PassportSpec;
 import io.vericode.spi.model.PassportYamlIO;
 import io.vericode.spi.model.ProjectState.LockedCapsuleEntry;
@@ -330,9 +334,170 @@ class VericodeEngineLifecycleTest {
         assertThat(vericodeGitignore).doesNotContain("config.json", "locks.json", "specs", "harnesses");
     }
 
+    @Test
+    void umbrellaStatusSliceLifecycleAutoRoutingAndActiveWorkspacesRegistry() throws IOException {
+        Path umbrella = Files.createDirectories(tempDir.resolve("shift-app"));
+        Path profileService = Files.createDirectories(umbrella.resolve("shift-profile/service"));
+        Path authRepo = Files.createDirectories(umbrella.resolve("shift-auth"));
+        Files.writeString(profileService.resolve("build.gradle"), "plugins { id 'java' }\n");
+        Files.writeString(authRepo.resolve("pom.xml"), "<project/>\n");
+
+        Path capsuleFile = profileService.resolve("src/main/java/com/acme/billing/RefundOrderCapsule.java");
+        Path portFile = profileService.resolve("src/main/java/com/acme/billing/OrderPort.java");
+        Files.createDirectories(capsuleFile.getParent());
+        Files.writeString(capsuleFile, "package com.acme.billing; class RefundOrderCapsule {}");
+        Files.writeString(portFile, "package com.acme.billing; interface OrderPort {}");
+
+        Path authFile = authRepo.resolve("src/main/java/com/acme/auth/AuthService.java");
+        Files.createDirectories(authFile.getParent());
+        Files.writeString(authFile, "package com.acme.auth; class AuthService {}");
+
+        Path vaultDir = Files.createDirectories(tempDir.resolve("vault-umbrella"));
+        FakeDriver driver = new FakeDriver();
+        driver.markerSupportedOnly = true;
+        VericodeEngine engine = new VericodeEngine(vaultDir, List.of(driver));
+
+        VericodeEngine.EngineStatus umbrellaStatus = engine.status(umbrella);
+        assertThat(umbrellaStatus.driverId()).isNull();
+        assertThat(umbrellaStatus.discoveredWorkspaces())
+                .containsExactly("shift-auth", "shift-profile/service");
+        assertThat(Files.exists(umbrella.resolve(".vericode"))).isFalse();
+
+        SliceResult multiSlice = engine.slice(umbrella, "Capsule", 2, 2500);
+        assertThat(Files.exists(umbrella.resolve(".vericode"))).isFalse();
+        assertThat(Files.exists(profileService.resolve(".vericode/index.db"))).isTrue();
+        assertThat(Files.exists(authRepo.resolve(".vericode/index.db"))).isTrue();
+        assertThat(multiSlice.formattedContext())
+                .contains("[workspace: shift-auth]")
+                .contains("[workspace: shift-profile/service]")
+                .contains("workspaceRoot");
+
+        SliceResult targetedByQuery = engine.slice(umbrella, "shift-auth", 2, 2500);
+        assertThat(targetedByQuery.formattedContext())
+                .contains("[workspace: shift-auth]")
+                .doesNotContain("[workspace: shift-profile/service]");
+
+        Path emptyDir = Files.createDirectories(tempDir.resolve("empty-home"));
+        SliceResult emptySlice = engine.slice(emptyDir, "Anything", 2, 2500);
+        assertThat(Files.exists(emptyDir.resolve(".vericode"))).isFalse();
+        assertThat(emptySlice.totalGraphNodes()).isZero();
+        assertThat(emptySlice.formattedContext()).contains("No supported workspace found under");
+
+        Files.createDirectories(profileService.resolve(".vericode/specs"));
+        Files.createDirectories(profileService.resolve(".vericode/harnesses"));
+        Files.writeString(profileService.resolve(".vericode/specs/RefundOrder.yaml"), """
+                capsule: RefundOrder
+                targetClass: com.acme.billing.RefundOrderCapsule
+                entryMethod: execute
+                rules:
+                  - id: R1
+                    text: Rule 1
+                """);
+        Files.writeString(profileService.resolve(".vericode/harnesses/RefundOrderCheck.java"),
+                "class RefundOrderCheck {}");
+
+        SpecValidationResult lockResult = engine.lockSpec(umbrella, "RefundOrder");
+        assertThat(lockResult.status()).isEqualTo(VerifyStatus.PASSED);
+        assertThat(Files.exists(umbrella.resolve(".vericode"))).isFalse();
+        assertThat(engine.status(profileService).state().phase()).isEqualTo(TaskPhase.LOCKED_IMPL);
+
+        Path registryPath = vaultDir.resolve("active-workspaces.json");
+        String realProfilePath = profileService.toRealPath().toString();
+        assertThat(readRegistry(registryPath)).containsEntry(realProfilePath, "LOCKED_IMPL");
+
+        VerificationReport verifyResult = engine.verify(umbrella, "RefundOrder");
+        assertThat(verifyResult.status()).isEqualTo(VerifyStatus.PASSED);
+        assertThat(readRegistry(registryPath)).containsEntry(realProfilePath, "WIRING");
+
+        WiringReport wireResult = engine.wireCheck(umbrella, "RefundOrder");
+        assertThat(wireResult.status()).isEqualTo(VerifyStatus.PASSED);
+        assertThat(readRegistry(registryPath)).doesNotContainKey(realProfilePath);
+
+        TaskState reqUnlock = engine.requestUnlock(umbrella, "RefundOrder", "Update rule");
+        assertThat(reqUnlock.phase()).isEqualTo(TaskPhase.AWAITING_HUMAN);
+        assertThat(readRegistry(registryPath)).containsEntry(realProfilePath, "AWAITING_HUMAN");
+
+        TaskState unlocked = engine.unlock(umbrella, "RefundOrder");
+        assertThat(unlocked.phase()).isEqualTo(TaskPhase.SPEC_DRAFT);
+        assertThat(readRegistry(registryPath)).containsEntry(realProfilePath, "SPEC_DRAFT");
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> engine.lockSpec(umbrella, "MissingCapsule"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(profileService.toString())
+                .hasMessageContaining(authRepo.toString());
+
+        Path singleUmbrella = Files.createDirectories(tempDir.resolve("single-umbrella"));
+        Path onlyChild = Files.createDirectories(singleUmbrella.resolve("only-service"));
+        Files.writeString(onlyChild.resolve("pom.xml"), "<project/>\n");
+        Path onlyFile = onlyChild.resolve("src/main/java/com/acme/OnlyService.java");
+        Files.createDirectories(onlyFile.getParent());
+        Files.writeString(onlyFile, "package com.acme; class OnlyService {}");
+
+        SliceResult singleAutoSlice = engine.slice(singleUmbrella, "OnlyService", 2, 2500);
+        assertThat(Files.exists(singleUmbrella.resolve(".vericode"))).isFalse();
+        assertThat(Files.exists(onlyChild.resolve(".vericode/index.db"))).isTrue();
+        assertThat(singleAutoSlice.formattedContext()).contains("OnlyService");
+    }
+
+    @Test
+    void discoversDepth4HomeProjectsAndRoutesDeepWorkspacesViaActiveRegistry() throws IOException {
+        Path fakeHome = Files.createDirectories(tempDir.resolve("home"));
+        Path downloadsNoise = Files.createDirectories(fakeHome.resolve("Downloads/archive/pom-fake"));
+        Files.writeString(downloadsNoise.resolve("pom.xml"), "<project/>\n");
+        Files.createDirectories(fakeHome.resolve("Documents/notes"));
+        Files.createDirectories(fakeHome.resolve("Desktop/tmp"));
+
+        Path depth4Service = Files.createDirectories(fakeHome.resolve("Source/shift-app/shift-profile/service"));
+        Files.writeString(depth4Service.resolve("build.gradle"), "plugins { id 'java' }\n");
+
+        Path vaultDir = Files.createDirectories(tempDir.resolve("vault-depth"));
+        FakeDriver driver = new FakeDriver();
+        driver.markerSupportedOnly = true;
+        VericodeEngine engine = new VericodeEngine(vaultDir, List.of(driver));
+
+        VericodeEngine.EngineStatus homeStatus = engine.status(fakeHome);
+        assertThat(homeStatus.driverId()).isNull();
+        assertThat(homeStatus.discoveredWorkspaces())
+                .containsExactly("Source/shift-app/shift-profile/service");
+
+        Path deepService = Files.createDirectories(fakeHome.resolve("org/team/group/area/sub/deep-service"));
+        Files.writeString(deepService.resolve("pom.xml"), "<project/>\n");
+        Path deepCap = deepService.resolve("src/main/java/com/acme/billing/RefundOrderCapsule.java");
+        Path deepPort = deepService.resolve("src/main/java/com/acme/billing/OrderPort.java");
+        Files.createDirectories(deepCap.getParent());
+        Files.writeString(deepCap, "package com.acme.billing; class RefundOrderCapsule {}");
+        Files.writeString(deepPort, "package com.acme.billing; interface OrderPort {}");
+        Files.createDirectories(deepService.resolve(".vericode/specs"));
+        Files.createDirectories(deepService.resolve(".vericode/harnesses"));
+        Files.writeString(deepService.resolve(".vericode/specs/RefundOrder.yaml"), """
+                capsule: RefundOrder
+                targetClass: com.acme.billing.RefundOrderCapsule
+                entryMethod: execute
+                rules:
+                  - id: R1
+                    text: Rule 1
+                """);
+        Files.writeString(deepService.resolve(".vericode/harnesses/RefundOrderCheck.java"),
+                "class RefundOrderCheck {}");
+
+        assertThat(engine.discoverChildWorkspaces(fakeHome)).doesNotContain(deepService);
+        assertThat(engine.lockSpec(deepService, "RefundOrder").status()).isEqualTo(VerifyStatus.PASSED);
+        assertThat(engine.verify(fakeHome, "RefundOrder").status()).isEqualTo(VerifyStatus.PASSED);
+        assertThat(engine.status(deepService).state().phase()).isEqualTo(TaskPhase.WIRING);
+        assertThat(engine.requestUnlock(fakeHome, "RefundOrder", "Update rule").phase())
+                .isEqualTo(TaskPhase.AWAITING_HUMAN);
+        assertThat(engine.unlock(fakeHome, "RefundOrder").phase()).isEqualTo(TaskPhase.SPEC_DRAFT);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, String> readRegistry(Path registryPath) throws IOException {
+        return PassportYamlIO.jsonMapper().readValue(registryPath.toFile(), Map.class);
+    }
+
     private static final class FakeDriver implements LanguageDriver {
         boolean failVerify;
         boolean failLock;
+        boolean markerSupportedOnly;
         String overrideTargetFile;
 
         @Override
@@ -342,17 +507,51 @@ class VericodeEngineLifecycleTest {
 
         @Override
         public boolean supportsWorkspace(Path workspaceRoot) {
-            return true;
+            if (!markerSupportedOnly) {
+                return true;
+            }
+            return workspaceRoot != null && (Files.isRegularFile(workspaceRoot.resolve("pom.xml"))
+                    || Files.isRegularFile(workspaceRoot.resolve("build.gradle")));
         }
 
         @Override
         public List<Path> discoverSourceFiles(Path workspaceRoot, VericodeConfig config) {
-            return List.of();
+            if (!markerSupportedOnly) {
+                return List.of();
+            }
+            Path srcRoot = workspaceRoot.resolve("src/main/java");
+            if (!Files.isDirectory(srcRoot)) {
+                return List.of();
+            }
+            try (var walk = Files.walk(srcRoot)) {
+                return walk.filter(Files::isRegularFile)
+                        .filter(p -> p.getFileName().toString().endsWith(".java"))
+                        .toList();
+            } catch (IOException e) {
+                return List.of();
+            }
         }
 
         @Override
         public GraphDelta indexFiles(Path workspaceRoot, List<Path> changedFiles, List<String> deletedRelativePaths) {
-            return new GraphDelta(List.of(), List.of());
+            if (!markerSupportedOnly) {
+                return new GraphDelta(List.of(), List.of());
+            }
+            List<IndexedFileDelta> deltas = new java.util.ArrayList<>();
+            for (Path file : changedFiles) {
+                String rel = workspaceRoot.toAbsolutePath().normalize()
+                        .relativize(file.toAbsolutePath().normalize())
+                        .toString()
+                        .replace('\\', '/');
+                String simple = file.getFileName().toString().replace(".java", "");
+                deltas.add(new IndexedFileDelta(
+                        rel,
+                        "sha-" + simple,
+                        List.of(new GraphNode(simple, NodeKind.CLASS, simple, rel, 1, 1, "class " + simple, Map.of())),
+                        List.of()
+                ));
+            }
+            return new GraphDelta(deltas, deletedRelativePaths == null ? List.of() : deletedRelativePaths);
         }
 
         @Override

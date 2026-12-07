@@ -111,7 +111,29 @@ def detect_event(payload, cli_event):
     return "pre-tool"
 
 
-def find_workspace(payload):
+_BUILD_MARKERS = (
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+)
+
+_ACTIVE_PHASES = frozenset({"LOCKED_IMPL", "WIRING", "AWAITING_HUMAN"})
+
+
+def _is_build_root(cur):
+    for marker in _BUILD_MARKERS:
+        if os.path.exists(os.path.join(cur, marker)):
+            return True
+    return False
+
+
+def _is_project_boundary(cur):
+    return os.path.exists(os.path.join(cur, ".git")) or _is_build_root(cur)
+
+
+def get_cwd_real(payload):
     start = payload.get("cwd")
     if not start:
         wps = payload.get("workspacePaths")
@@ -119,28 +141,121 @@ def find_workspace(payload):
             start = wps[0]
     if not start or not os.path.isdir(start):
         start = os.getcwd()
-    start = os.path.realpath(start)
+    return os.path.realpath(start)
 
+
+def get_vault_base_dir():
+    env_override = os.environ.get("VERICODE_VAULT_DIR", "").strip()
+    if env_override:
+        return os.path.realpath(env_override)
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg:
+        return os.path.realpath(os.path.join(xdg, "vericode", "vault"))
+    return os.path.realpath(os.path.join(os.path.expanduser("~"), ".local", "share", "vericode", "vault"))
+
+
+def find_workspace_for_target(target_real):
+    home_real = os.path.realpath(os.path.expanduser("~"))
+    cur = os.path.dirname(target_real)
+    first_boundary = None
+    crossed_git = False
+    while True:
+        if cur == home_real:
+            return (first_boundary or cur), None
+        vdir = os.path.join(cur, ".vericode")
+        if os.path.isdir(vdir):
+            if first_boundary is None:
+                return cur, vdir
+            if _is_build_root(cur) and not crossed_git:
+                return cur, vdir
+            return first_boundary, None
+        has_git = os.path.exists(os.path.join(cur, ".git"))
+        if has_git or _is_build_root(cur):
+            if first_boundary is None:
+                first_boundary = cur
+            if has_git:
+                crossed_git = True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return (first_boundary or cur), None
+        cur = parent
+
+
+def _walk_up_for_workspace(start):
+    home_real = os.path.realpath(os.path.expanduser("~"))
     cur = start
     while True:
+        if cur == home_real:
+            return cur, None
         vdir = os.path.join(cur, ".vericode")
         if os.path.isdir(vdir):
             return cur, vdir
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-
-    cur = start
-    while True:
-        if os.path.exists(os.path.join(cur, ".git")):
+        if _is_project_boundary(cur):
             return cur, None
         parent = os.path.dirname(cur)
         if parent == cur:
-            break
+            return start, None
         cur = parent
 
-    return start, None
+
+def find_active_child_workspaces(cwd_real):
+    registry_path = os.path.join(get_vault_base_dir(), "active-workspaces.json")
+    try:
+        with open(registry_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+
+    candidates = []
+    if isinstance(data, list):
+        candidates = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("workspaces"), list):
+            candidates = data["workspaces"]
+        elif isinstance(data.get("workspaces"), dict):
+            candidates = list(data["workspaces"].keys())
+        elif isinstance(data.get("active"), list):
+            candidates = data["active"]
+        else:
+            candidates = [k for k in data.keys() if isinstance(k, str) and os.path.isabs(k)]
+
+    results = []
+    seen = set()
+    for item in candidates:
+        ws_path = item.get("workspaceRoot") or item.get("path") if isinstance(item, dict) else item
+        if not isinstance(ws_path, str) or not ws_path.strip():
+            continue
+        ws_real = os.path.realpath(ws_path.strip())
+        if ws_real in seen or not is_under_dir(ws_real, cwd_real):
+            continue
+        vdir = os.path.join(ws_real, ".vericode")
+        state_path = os.path.join(vdir, "state.json")
+        if not os.path.isdir(vdir) or not os.path.exists(state_path):
+            continue
+        state = load_json(state_path, {})
+        if (state.get("phase") or "IDLE") in _ACTIVE_PHASES:
+            seen.add(ws_real)
+            results.append((ws_real, vdir))
+    return results
+
+
+def find_workspace(payload):
+    start = get_cwd_real(payload)
+    ws_root, vdir = _walk_up_for_workspace(start)
+    if vdir:
+        state = load_json(os.path.join(vdir, "state.json"), {})
+        phase = state.get("phase") or "IDLE"
+        if phase in _ACTIVE_PHASES or phase == "SPEC_DRAFT":
+            return ws_root, vdir
+        active_children = find_active_child_workspaces(start)
+        if active_children:
+            return active_children[0]
+        return ws_root, vdir
+
+    active_children = find_active_child_workspaces(start)
+    if active_children:
+        return active_children[0]
+    return ws_root, None
 
 
 def load_json(path, default):
@@ -393,7 +508,55 @@ def _collect_locked_reals(ws_root, state, locks):
     return locked
 
 
-def _check_shell_command(host, cmd, ws_root, vericode_dir, config, state, locks, phase, target_class_real, locked_paths_real):
+def _load_ws_ctx(ws_root, vdir, cache):
+    if vdir in cache:
+        return cache[vdir]
+    config = load_json(os.path.join(vdir, "config.json"), {}) if vdir else {}
+    state = load_json(os.path.join(vdir, "state.json"), {}) if vdir else {}
+    locks = load_json(os.path.join(vdir, "locks.json"), {}) if vdir else {}
+    phase = state.get("phase") or "IDLE"
+    target_class_real = resolve_path(ws_root, state.get("targetClassFile"))
+    locked_paths_real = {resolve_path(ws_root, p) for p in (state.get("lockedPaths") or []) if p}
+    ctx = (ws_root, vdir, config, state, locks, phase, target_class_real, locked_paths_real)
+    if vdir:
+        cache[vdir] = ctx
+    return ctx
+
+
+def _check_shell_redir_for_ctx(host, rt_clean, rt_real, ctx):
+    ws_root, vericode_dir, config, state, locks, phase, target_class_real, _ = ctx
+    if vericode_dir and is_under_dir(rt_real, vericode_dir):
+        emit_pre_tool(host, False, f"Shell redirection to .vericode/ is forbidden: {rt_clean}")
+    if phase == "AWAITING_HUMAN":
+        emit_pre_tool(host, False, "AWAITING_HUMAN: shell redirection is blocked until human unlock.")
+    if phase == "LOCKED_IMPL" and rt_real != target_class_real:
+        emit_pre_tool(host, False, f"Shell redirection to '{rt_clean}' is forbidden in LOCKED_IMPL.")
+    if phase in ("IDLE", "CERTIFIED") and vericode_dir and config.get("idleEditMaxLines", 20) == 0 and rt_real and rt_real.endswith(".java"):
+        emit_pre_tool(host, False, f"Shell redirection to .java file '{rt_clean}' is forbidden when idleEditMaxLines=0.")
+
+
+def _check_shell_token_for_ctx(host, tok, tok_real, ctx, locked_basenames):
+    ws_root, vericode_dir, config, state, locks, phase, target_class_real, locked_paths_real = ctx
+    if phase == "AWAITING_HUMAN" and vericode_dir and is_under_dir(tok_real, ws_root):
+        emit_pre_tool(host, False, "AWAITING_HUMAN: mutating shell commands are blocked until human unlock.")
+    if vericode_dir and is_under_dir(tok_real, vericode_dir):
+        emit_pre_tool(host, False, f"Shell mutation referencing .vericode/ is forbidden: {tok}")
+    if vericode_dir:
+        deny_reason = check_permanent_locks(ws_root, vericode_dir, state, locks, tok_real)
+        if deny_reason:
+            emit_pre_tool(host, False, deny_reason)
+    if os.path.basename(tok_real) in locked_basenames and not tok_real.startswith("/tmp/"):
+        emit_pre_tool(host, False, f"Shell mutation referencing locked file basename '{os.path.basename(tok_real)}' is forbidden.")
+    if phase == "LOCKED_IMPL" and tok_real != target_class_real and is_under_dir(tok_real, ws_root):
+        emit_pre_tool(host, False, f"LOCKED_IMPL forbids mutating '{tok}'; only '{state.get('targetClassFile')}' may be edited.")
+    if phase == "WIRING" and (tok_real == target_class_real or tok_real in locked_paths_real):
+        emit_pre_tool(host, False, f"WIRING forbids mutating locked file '{tok}'.")
+    idle_zero = phase in ("IDLE", "CERTIFIED") and vericode_dir and config.get("idleEditMaxLines", 20) == 0
+    if idle_zero and tok_real.endswith(".java") and not tok_real.endswith(("Test.java", "Tests.java")):
+        emit_pre_tool(host, False, f"Shell mutation of .java file '{tok}' is forbidden when idleEditMaxLines=0.")
+
+
+def _check_shell_command(host, cmd, cwd_real, ws_root, vericode_dir, config, state, locks, phase, target_class_real, locked_paths_real):
     if not isinstance(cmd, str) or not cmd.strip():
         return
     re_mod = _re()
@@ -411,18 +574,23 @@ def _check_shell_command(host, cmd, ws_root, vericode_dir, config, state, locks,
     if is_mutating and vericode_dir and ".vericode" in cmd:
         emit_pre_tool(host, False, "Shell mutation referencing .vericode/ is forbidden.")
 
+    primary_ctx = (ws_root, vericode_dir, config, state, locks, phase, target_class_real, locked_paths_real)
+    ctx_cache = {}
+    if vericode_dir:
+        ctx_cache[vericode_dir] = primary_ctx
+
     redir_targets = re_mod.findall(r"(?:>>?(?![&])\s*|\btee(?:\s+-a)?\s+)([^\s;|&]+)", cmd)
     for rt in redir_targets:
         rt_clean = rt.strip("'\"")
         if rt_clean == "/dev/null" or rt_clean.startswith("/tmp/"):
             continue
-        rt_real = resolve_path(ws_root, rt_clean)
-        if vericode_dir and is_under_dir(rt_real, vericode_dir):
-            emit_pre_tool(host, False, f"Shell redirection to .vericode/ is forbidden: {rt_clean}")
-        if phase == "LOCKED_IMPL" and rt_real != target_class_real:
-            emit_pre_tool(host, False, f"Shell redirection to '{rt_clean}' is forbidden in LOCKED_IMPL.")
-        if phase in ("IDLE", "CERTIFIED") and vericode_dir and config.get("idleEditMaxLines", 20) == 0 and rt_real and rt_real.endswith(".java"):
-            emit_pre_tool(host, False, f"Shell redirection to .java file '{rt_clean}' is forbidden when idleEditMaxLines=0.")
+        rt_real = resolve_path(cwd_real, rt_clean)
+        _check_shell_redir_for_ctx(host, rt_clean, rt_real, primary_ctx)
+        if rt_real:
+            c_ws, c_vdir = find_workspace_for_target(rt_real)
+            if c_vdir and c_vdir != vericode_dir:
+                c_ctx = _load_ws_ctx(c_ws, c_vdir, ctx_cache)
+                _check_shell_redir_for_ctx(host, rt_clean, rt_real, c_ctx)
 
     if re_mod.search(r"\b(?:python3?|node|perl|ruby|sh|bash)\s+-(?:c|e)\b", cmd):
         if phase == "LOCKED_IMPL":
@@ -436,29 +604,76 @@ def _check_shell_command(host, cmd, ws_root, vericode_dir, config, state, locks,
         if phase == "WIRING" and target_class_real:
             all_locked.add(target_class_real)
         locked_basenames = {os.path.basename(p) for p in all_locked if p}
-        idle_zero = phase in ("IDLE", "CERTIFIED") and vericode_dir and config.get("idleEditMaxLines", 20) == 0
         for tok in extract_shell_tokens(cmd):
             if "/" not in tok and "." not in tok:
                 continue
-            tok_real = resolve_path(ws_root, tok)
+            tok_real = resolve_path(cwd_real, tok)
             if not tok_real:
                 continue
-            if is_under_dir(tok_real, vericode_dir):
-                emit_pre_tool(host, False, f"Shell mutation referencing .vericode/ is forbidden: {tok}")
-            deny_reason = check_permanent_locks(ws_root, vericode_dir, state, locks, tok_real)
-            if deny_reason:
-                emit_pre_tool(host, False, deny_reason)
-            if os.path.basename(tok_real) in locked_basenames and not tok_real.startswith("/tmp/"):
-                emit_pre_tool(host, False, f"Shell mutation referencing locked file basename '{os.path.basename(tok_real)}' is forbidden.")
-            if phase == "LOCKED_IMPL" and tok_real != target_class_real and is_under_dir(tok_real, ws_root):
-                emit_pre_tool(host, False, f"LOCKED_IMPL forbids mutating '{tok}'; only '{state.get('targetClassFile')}' may be edited.")
-            if phase == "WIRING" and (tok_real == target_class_real or tok_real in locked_paths_real):
-                emit_pre_tool(host, False, f"WIRING forbids mutating locked file '{tok}'.")
-            if idle_zero and tok_real.endswith(".java") and not tok_real.endswith(("Test.java", "Tests.java")):
-                emit_pre_tool(host, False, f"Shell mutation of .java file '{tok}' is forbidden when idleEditMaxLines=0.")
+            _check_shell_token_for_ctx(host, tok, tok_real, primary_ctx, locked_basenames)
+            c_ws, c_vdir = find_workspace_for_target(tok_real)
+            if c_vdir and c_vdir != vericode_dir:
+                c_ctx = _load_ws_ctx(c_ws, c_vdir, ctx_cache)
+                c_all_locked = _collect_locked_reals(c_ws, c_ctx[3], c_ctx[4])
+                if c_ctx[5] == "WIRING" and c_ctx[6]:
+                    c_all_locked.add(c_ctx[6])
+                c_basenames = {os.path.basename(p) for p in c_all_locked if p}
+                _check_shell_token_for_ctx(host, tok, tok_real, c_ctx, c_basenames)
 
 
-def handle_pre_tool(host, payload, ws_root, vericode_dir):
+def _detect_spec_draft_target(target_real):
+    if not target_real:
+        return None
+    parent = os.path.dirname(target_real)
+    kind = os.path.basename(parent)
+    vdir_candidate = os.path.dirname(parent)
+    if os.path.basename(vdir_candidate) != ".vericode":
+        return None
+    ws_candidate = os.path.dirname(vdir_candidate)
+    if ws_candidate == os.path.realpath(os.path.expanduser("~")):
+        return None
+    name = os.path.basename(target_real)
+    if kind == "specs" and name.endswith(".yaml") and len(name) > 5:
+        return ws_candidate, vdir_candidate, name[:-5]
+    if kind == "harnesses" and name.endswith("Check.java") and len(name) > 10:
+        return ws_candidate, vdir_candidate, name[:-10]
+    return None
+
+
+def _maybe_transition_spec_draft(vdir, state, locks, target_real):
+    draft = _detect_spec_draft_target(target_real)
+    if not draft:
+        return False
+    _, draft_vdir, cap_id = draft
+    if draft_vdir != vdir:
+        return False
+    if cap_id in (locks.get("capsules") or {}):
+        return False
+    state["phase"] = "SPEC_DRAFT"
+    state["activeCapsuleId"] = cap_id
+    state["idleEditedLines"] = 0
+    return True
+
+
+def _update_active_workspace_registry(ws_real, new_phase):
+    registry_path = os.path.join(get_vault_base_dir(), "active-workspaces.json")
+    if not os.path.exists(registry_path) and not os.environ.get("VERICODE_VAULT_DIR"):
+        return
+    try:
+        data = load_json(registry_path, {}) if os.path.exists(registry_path) else {}
+        if isinstance(data.get("workspaces"), dict):
+            data["workspaces"][ws_real] = new_phase
+        elif isinstance(data.get("workspaces"), list):
+            if ws_real not in data["workspaces"]:
+                data["workspaces"].append(ws_real)
+        else:
+            data[ws_real] = new_phase
+        save_json_atomic(registry_path, data)
+    except OSError:
+        pass
+
+
+def handle_pre_tool(host, payload, cwd_real, ws_root, vericode_dir):
     tool_name, args = extract_tool_info(payload)
 
     if tool_name in READ_ONLY_TOOLS or tool_name.startswith("vericode_") or tool_name.startswith("mcp__vericode__"):
@@ -476,99 +691,144 @@ def handle_pre_tool(host, payload, ws_root, vericode_dir):
         cmd = args.get("CommandLine") or args.get("command") or args.get("cmd") or ""
         if isinstance(cmd, list):
             cmd = " ".join(str(x) for x in cmd)
-        _check_shell_command(host, cmd, ws_root, vericode_dir, config, state, locks, phase, target_class_real, locked_paths_real)
+        _check_shell_command(host, cmd, cwd_real, ws_root, vericode_dir, config, state, locks, phase, target_class_real, locked_paths_real)
         emit_pre_tool(host, True)
 
-    targets = extract_target_paths(ws_root, tool_name, args)
+    targets = extract_target_paths(cwd_real, tool_name, args)
     if not targets:
         if tool_name in WRITE_TOOLS and phase in ("LOCKED_IMPL", "AWAITING_HUMAN"):
             emit_pre_tool(host, False, f"{phase}: write tool '{tool_name}' with no resolvable target path is denied.")
         if tool_name not in WRITE_TOOLS:
             emit_pre_tool(host, True)
 
-    idle_delta = 0
+    grouped = {}
     for raw_path, target_real in targets:
-        if vericode_dir:
-            deny_reason = check_permanent_locks(ws_root, vericode_dir, state, locks, target_real)
-            if deny_reason:
-                emit_pre_tool(host, False, deny_reason)
+        t_ws_root, t_vdir = find_workspace_for_target(target_real)
+        if t_vdir is None:
+            draft = _detect_spec_draft_target(target_real)
+            if draft:
+                t_ws_root, t_vdir, _ = draft
+        grouped.setdefault((t_ws_root, t_vdir), []).append((raw_path, target_real))
 
-        if phase == "AWAITING_HUMAN":
-            emit_pre_tool(
-                host,
-                False,
-                "AWAITING_HUMAN: file writes are blocked until human unlock.",
-            )
-        elif phase == "LOCKED_IMPL":
-            if not target_class_real or target_real != target_class_real:
+    pending_saves = []
+    for (t_ws_root, t_vdir), group_targets in grouped.items():
+        t_config = load_json(os.path.join(t_vdir, "config.json"), {}) if t_vdir else {}
+        t_state = load_json(os.path.join(t_vdir, "state.json"), {}) if t_vdir else {}
+        t_locks = load_json(os.path.join(t_vdir, "locks.json"), {}) if t_vdir else {}
+        t_phase = t_state.get("phase") or "IDLE"
+        t_target_class_real = resolve_path(t_ws_root, t_state.get("targetClassFile"))
+        t_locked_paths_real = {resolve_path(t_ws_root, p) for p in (t_state.get("lockedPaths") or []) if p}
+
+        idle_delta = 0
+        state_dirty = False
+        for raw_path, target_real in group_targets:
+            if t_vdir:
+                deny_reason = check_permanent_locks(t_ws_root, t_vdir, t_state, t_locks, target_real)
+                if deny_reason:
+                    emit_pre_tool(host, False, deny_reason)
+
+            if t_vdir and t_phase in ("IDLE", "CERTIFIED"):
+                if _maybe_transition_spec_draft(t_vdir, t_state, t_locks, target_real):
+                    t_phase = "SPEC_DRAFT"
+                    state_dirty = True
+
+            if t_phase == "AWAITING_HUMAN":
                 emit_pre_tool(
                     host,
                     False,
-                    f"LOCKED_IMPL whitelist: only '{state.get('targetClassFile')}' may be edited, denied '{raw_path}'.",
+                    "AWAITING_HUMAN: file writes are blocked until human unlock.",
                 )
-        elif phase == "WIRING":
-            if is_under_dir(target_real, vericode_dir) or target_real == target_class_real or target_real in locked_paths_real:
-                emit_pre_tool(
-                    host,
-                    False,
-                    f"WIRING phase: '{raw_path}' is locked; edit only thin adapters or new wiring files.",
-                )
-        elif phase in ("IDLE", "CERTIFIED"):
-            enforce_idle = vericode_dir is not None or os.environ.get("VERICODE_ENFORCE_UNINITIALIZED") == "1"
-            if enforce_idle and target_real.endswith(".java") and not target_real.endswith(("Test.java", "Tests.java")):
-                max_lines = config.get("idleEditMaxLines", 20)
-                block_branching = config.get("blockIdleBranching", True)
-                if max_lines == 0:
+            elif t_phase == "LOCKED_IMPL":
+                if not t_target_class_real or target_real != t_target_class_real:
                     emit_pre_tool(
                         host,
                         False,
-                        "idleEditMaxLines=0: create a Vericode Task Passport via vericode_slice or request unlock.",
+                        f"LOCKED_IMPL whitelist: only '{t_state.get('targetClassFile')}' may be edited, denied '{raw_path}'.",
                     )
-                if max_lines > 0:
-                    added_text, new_lines = extract_added_text(tool_name, args)
-                    if block_branching and added_text and _branching_re().search(added_text):
+            elif t_phase == "WIRING":
+                if is_under_dir(target_real, t_vdir) or target_real == t_target_class_real or target_real in t_locked_paths_real:
+                    emit_pre_tool(
+                        host,
+                        False,
+                        f"WIRING phase: '{raw_path}' is locked; edit only thin adapters or new wiring files.",
+                    )
+            elif t_phase == "SPEC_DRAFT":
+                pass
+            elif t_phase in ("IDLE", "CERTIFIED"):
+                enforce_idle = t_vdir is not None or os.environ.get("VERICODE_ENFORCE_UNINITIALIZED") == "1"
+                if enforce_idle and target_real.endswith(".java") and not target_real.endswith(("Test.java", "Tests.java")):
+                    max_lines = t_config.get("idleEditMaxLines", 20)
+                    block_branching = t_config.get("blockIdleBranching", True)
+                    if max_lines == 0:
                         emit_pre_tool(
                             host,
                             False,
-                            "IDLE edit adds branching (if/switch/for/while) with blockIdleBranching=true; create a Task Passport via vericode_slice.",
+                            "idleEditMaxLines=0: create a Vericode Task Passport via vericode_slice or request unlock.",
                         )
-                    current_lines = int(state.get("idleEditedLines", 0) or 0)
-                    if current_lines + idle_delta + new_lines > max_lines:
-                        emit_pre_tool(
-                            host,
-                            False,
-                            f"IDLE edit budget exceeded ({current_lines} + {idle_delta + new_lines} > {max_lines}); create a Task Passport via vericode_slice.",
-                        )
-                    idle_delta += new_lines
+                    if max_lines > 0:
+                        added_text, new_lines = extract_added_text(tool_name, args)
+                        if block_branching and added_text and _branching_re().search(added_text):
+                            emit_pre_tool(
+                                host,
+                                False,
+                                "IDLE edit adds branching (if/switch/for/while) with blockIdleBranching=true; create a Task Passport via vericode_slice.",
+                            )
+                        current_lines = int(t_state.get("idleEditedLines", 0) or 0)
+                        if current_lines + idle_delta + new_lines > max_lines:
+                            emit_pre_tool(
+                                host,
+                                False,
+                                f"IDLE edit budget exceeded ({current_lines} + {idle_delta + new_lines} > {max_lines}); create a Task Passport via vericode_slice.",
+                            )
+                        idle_delta += new_lines
 
-    if vericode_dir and idle_delta > 0:
-        state.setdefault("phase", "IDLE")
-        state["idleEditedLines"] = int(state.get("idleEditedLines", 0) or 0) + idle_delta
-        save_json_atomic(os.path.join(vericode_dir, "state.json"), state)
+        if t_vdir and (idle_delta > 0 or state_dirty):
+            if idle_delta > 0:
+                t_state.setdefault("phase", "IDLE")
+                t_state["idleEditedLines"] = int(t_state.get("idleEditedLines", 0) or 0) + idle_delta
+            pending_saves.append((t_vdir, t_state))
+
+    for t_vdir, t_state in pending_saves:
+        save_json_atomic(os.path.join(t_vdir, "state.json"), t_state)
 
     emit_pre_tool(host, True)
 
 
-def handle_on_stop(host, payload, vericode_dir):
-    if not vericode_dir:
-        emit_on_stop(host, True)
+def _collect_lifecycle_workspaces(cwd_real, ws_root, vericode_dir):
+    workspaces = []
+    seen = set()
+    if vericode_dir:
+        seen.add(vericode_dir)
+        workspaces.append((ws_root, vericode_dir))
+    for c_ws, c_vdir in find_active_child_workspaces(cwd_real):
+        if c_vdir not in seen:
+            seen.add(c_vdir)
+            workspaces.append((c_ws, c_vdir))
+    return workspaces
 
-    state_path = os.path.join(vericode_dir, "state.json")
-    state = load_json(state_path, {})
-    phase = state.get("phase") or "IDLE"
 
-    if phase in ("LOCKED_IMPL", "WIRING"):
-        if payload.get("continuationActive") or payload.get("stop_hook_active") or state.get("continuationActive"):
-            emit_on_stop(host, True)
-        state["continuationActive"] = True
-        save_json_atomic(state_path, state)
-        next_tool = "vericode_verify" if phase == "LOCKED_IMPL" else "vericode_wire_check"
-        emit_on_stop(host, False, f"Task is in {phase} phase. Run {next_tool} before stopping.")
+def handle_on_stop(host, payload, cwd_real, ws_root, vericode_dir):
+    workspaces = _collect_lifecycle_workspaces(cwd_real, ws_root, vericode_dir)
+    for w_root, vdir in workspaces:
+        state_path = os.path.join(vdir, "state.json")
+        state = load_json(state_path, {})
+        phase = state.get("phase") or "IDLE"
+        if phase in ("LOCKED_IMPL", "WIRING"):
+            if payload.get("continuationActive") or payload.get("stop_hook_active") or state.get("continuationActive"):
+                continue
+            state["continuationActive"] = True
+            save_json_atomic(state_path, state)
+            next_tool = "vericode_verify" if phase == "LOCKED_IMPL" else "vericode_wire_check"
+            if w_root != cwd_real:
+                reason = f"Task in workspace '{w_root}' is in {phase} phase. Run {next_tool} before stopping."
+            else:
+                reason = f"Task is in {phase} phase. Run {next_tool} before stopping."
+            emit_on_stop(host, False, reason)
 
     emit_on_stop(host, True)
 
 
-def handle_on_prompt(host, payload, vericode_dir):
+def handle_on_prompt(host, payload, cwd_real, ws_root, vericode_dir):
     inv_num = payload.get("invocationNum")
     if inv_num is not None:
         try:
@@ -577,42 +837,50 @@ def handle_on_prompt(host, payload, vericode_dir):
         except (TypeError, ValueError):
             pass
 
-    if not vericode_dir:
+    workspaces = _collect_lifecycle_workspaces(cwd_real, ws_root, vericode_dir)
+    if not workspaces:
         emit_on_prompt(host)
 
-    state_path = os.path.join(vericode_dir, "state.json")
-    if not os.path.exists(state_path):
-        emit_on_prompt(host)
-
-    state = load_json(state_path, {})
-    changed = False
-    if state.get("continuationActive"):
-        state["continuationActive"] = False
-        changed = True
-
-    msg = None
+    msgs = []
     user_text = payload.get("lastUserInput") or payload.get("prompt") or payload.get("userMessage") or ""
-    if state.get("phase") == "AWAITING_HUMAN" and isinstance(user_text, str) and _unlock_re().search(user_text):
-        state["phase"] = "SPEC_DRAFT"
-        state["attempt"] = 0
-        state["idleEditedLines"] = 0
-        state["lockedPaths"] = []
-        state["awaitingReason"] = None
-        active_id = state.get("activeCapsuleId")
-        if active_id:
-            locks_path = os.path.join(vericode_dir, "locks.json")
-            locks = load_json(locks_path, {})
-            capsules = locks.get("capsules")
-            if isinstance(capsules, dict) and active_id in capsules:
-                del capsules[active_id]
-                save_json_atomic(locks_path, locks)
-        changed = True
-        msg = "Vericode unlocked: phase transitioned from AWAITING_HUMAN to SPEC_DRAFT."
+    has_unlock = isinstance(user_text, str) and bool(_unlock_re().search(user_text))
 
-    if changed:
-        save_json_atomic(state_path, state)
+    for w_root, vdir in workspaces:
+        state_path = os.path.join(vdir, "state.json")
+        if not os.path.exists(state_path):
+            continue
+        state = load_json(state_path, {})
+        changed = False
+        if state.get("continuationActive"):
+            state["continuationActive"] = False
+            changed = True
 
-    emit_on_prompt(host, msg)
+        if state.get("phase") == "AWAITING_HUMAN" and has_unlock:
+            state["phase"] = "SPEC_DRAFT"
+            state["attempt"] = 0
+            state["idleEditedLines"] = 0
+            state["lockedPaths"] = []
+            state["awaitingReason"] = None
+            active_id = state.get("activeCapsuleId")
+            if active_id:
+                locks_path = os.path.join(vdir, "locks.json")
+                locks = load_json(locks_path, {})
+                capsules = locks.get("capsules")
+                if isinstance(capsules, dict) and active_id in capsules:
+                    del capsules[active_id]
+                    save_json_atomic(locks_path, locks)
+            changed = True
+            if w_root != cwd_real and len(workspaces) > 1:
+                msgs.append(f"Vericode unlocked ({w_root}): phase transitioned from AWAITING_HUMAN to SPEC_DRAFT.")
+            else:
+                msgs.append("Vericode unlocked: phase transitioned from AWAITING_HUMAN to SPEC_DRAFT.")
+
+        if changed:
+            save_json_atomic(state_path, state)
+            if state.get("phase") == "SPEC_DRAFT" and has_unlock:
+                _update_active_workspace_registry(w_root, "SPEC_DRAFT")
+
+    emit_on_prompt(host, "\n".join(msgs) if msgs else None)
 
 
 def main():
@@ -627,14 +895,15 @@ def main():
 
     host = detect_host(payload, cli_host)
     event = detect_event(payload, cli_event)
+    cwd_real = get_cwd_real(payload)
     ws_root, vericode_dir = find_workspace(payload)
 
     if event == "pre-tool":
-        handle_pre_tool(host, payload, ws_root, vericode_dir)
+        handle_pre_tool(host, payload, cwd_real, ws_root, vericode_dir)
     elif event == "on-stop":
-        handle_on_stop(host, payload, vericode_dir)
+        handle_on_stop(host, payload, cwd_real, ws_root, vericode_dir)
     elif event == "on-prompt":
-        handle_on_prompt(host, payload, vericode_dir)
+        handle_on_prompt(host, payload, cwd_real, ws_root, vericode_dir)
     else:
         emit_pre_tool(host, True)
 

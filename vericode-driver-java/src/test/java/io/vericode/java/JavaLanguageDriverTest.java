@@ -787,4 +787,30 @@ class JavaLanguageDriverTest {
         assertThat(verifyRes.violations()).anySatisfy(v ->
                 assertThat(v.minimalCounterexample()).containsKey("errorType"));
     }
+
+    @Test
+    void supportsWorkspaceAcceptsJavaProjectRootsAndRejectsMultiRepoUmbrellaDirs() throws IOException {
+        Path umbrella = Files.createDirectories(root.resolve("shift-app"));
+        Path profileService = Files.createDirectories(umbrella.resolve("shift-profile/service"));
+        Files.writeString(umbrella.resolve("shift-profile/.git"), "gitdir: ../.git\n");
+        Files.writeString(profileService.resolve("build.gradle"), "plugins { id 'java' }\n");
+        Path authRepo = Files.createDirectories(umbrella.resolve("shift-auth"));
+        Files.writeString(authRepo.resolve("pom.xml"), "<project/>\n");
+        Files.writeString(umbrella.resolve("Scratch.java"), "class Scratch {}\n");
+
+        assertThat(driver.supportsWorkspace(umbrella)).isFalse();
+        assertThat(driver.supportsWorkspace(umbrella.resolve("shift-profile"))).isFalse();
+        assertThat(driver.supportsWorkspace(profileService)).isTrue();
+        assertThat(driver.supportsWorkspace(authRepo)).isTrue();
+
+        Path gradleMultiModule = Files.createDirectories(root.resolve("gradle-multi"));
+        Files.writeString(gradleMultiModule.resolve("settings.gradle.kts"), "rootProject.name = \"multi\"\n");
+        assertThat(driver.supportsWorkspace(gradleMultiModule)).isTrue();
+
+        Path flatJavaDir = Files.createDirectories(root.resolve("flat-java"));
+        Path helperFile = flatJavaDir.resolve("src/com/acme/Helper.java");
+        Files.createDirectories(helperFile.getParent());
+        Files.writeString(helperFile, "package com.acme; class Helper {}\n");
+        assertThat(driver.supportsWorkspace(flatJavaDir)).isTrue();
+    }
 }

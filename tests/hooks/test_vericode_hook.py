@@ -49,13 +49,17 @@ class VericodeHookTest(unittest.TestCase):
         with open(os.path.join(self.vericode_dir, name), "r", encoding="utf-8") as f:
             return json.load(f)
 
-    def _run_hook(self, args, payload):
+    def _run_hook(self, args, payload, cwd=None, env=None):
+        run_env = os.environ.copy()
+        if env:
+            run_env.update(env)
         proc = subprocess.run(
             [HOOK_BIN] + args,
             input=json.dumps(payload),
             text=True,
             capture_output=True,
-            cwd=self.ws,
+            cwd=cwd or self.ws,
+            env=run_env,
         )
         return proc
 
@@ -713,6 +717,233 @@ if (!rejected) process.exit(1);
             "toolCall": {"name": "NotebookEdit", "args": {"notebook_path": "other.ipynb"}},
         })
         self.assertEqual(json.loads(p_nb.stdout)["decision"], "deny")
+
+    def test_multi_repo_umbrella_and_home_isolation(self):
+        umbrella = os.path.join(self.ws, "shift-app")
+        umbrella_v = os.path.join(umbrella, ".vericode")
+        os.makedirs(umbrella_v, exist_ok=True)
+        with open(os.path.join(umbrella_v, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"idleEditMaxLines": 20, "blockIdleBranching": True}, f)
+        with open(os.path.join(umbrella_v, "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"phase": "IDLE", "idleEditedLines": 18}, f)
+        with open(os.path.join(umbrella_v, "locks.json"), "w", encoding="utf-8") as f:
+            json.dump({"capsules": {}}, f)
+
+        child = os.path.join(umbrella, "shift-profile", "service")
+        child_v = os.path.join(child, ".vericode")
+        child_java_dir = os.path.join(child, "src", "main", "java", "com", "acme")
+        os.makedirs(child_v, exist_ok=True)
+        os.makedirs(child_java_dir, exist_ok=True)
+        with open(os.path.join(child, "build.gradle"), "w", encoding="utf-8") as f:
+            f.write("plugins { id 'java' }\n")
+        with open(os.path.join(child_v, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"idleEditMaxLines": 20, "blockIdleBranching": True}, f)
+        with open(os.path.join(child_v, "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"phase": "IDLE", "idleEditedLines": 0}, f)
+        with open(os.path.join(child_v, "locks.json"), "w", encoding="utf-8") as f:
+            json.dump({"capsules": {}}, f)
+
+        # 5-line edit in child succeeds (would fail 18 + 5 > 20 if hijacked by umbrella)
+        five_lines = "\n".join([f"int a{i} = {i};" for i in range(5)])
+        p_child = self._run_hook(["pre-tool"], {
+            "cwd": umbrella,
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": "shift-profile/service/src/main/java/com/acme/Foo.java", "Content": five_lines},
+            },
+        }, cwd=umbrella)
+        self.assertEqual(json.loads(p_child.stdout)["decision"], "allow")
+        with open(os.path.join(child_v, "state.json"), "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["idleEditedLines"], 5)
+        with open(os.path.join(umbrella_v, "state.json"), "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["idleEditedLines"], 18)
+
+        # Sibling child with pom.xml and NO .vericode/ must not inherit umbrella .vericode/
+        other = os.path.join(umbrella, "other-service")
+        other_java_dir = os.path.join(other, "src", "main", "java", "com", "acme")
+        os.makedirs(other_java_dir, exist_ok=True)
+        with open(os.path.join(other, "pom.xml"), "w", encoding="utf-8") as f:
+            f.write("<project/>\n")
+        big_branching = "if (x > 0) {\n" + "\n".join([f"  int v{i} = {i};" for i in range(25)]) + "\n}"
+        p_other = self._run_hook(["pre-tool"], {
+            "cwd": umbrella,
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": "other-service/src/main/java/com/acme/Bar.java", "Content": big_branching},
+            },
+        }, cwd=umbrella)
+        self.assertEqual(json.loads(p_other.stdout)["decision"], "allow")
+
+        # Multi-module Gradle repo (root/.vericode + root/settings.gradle.kts + root/submod/build.gradle.kts)
+        # MUST enforce root/.vericode locks on submod/src/main/java/Foo.java
+        mm_root = os.path.join(self.ws, "mm-repo")
+        mm_v = os.path.join(mm_root, ".vericode")
+        mm_sub_java = os.path.join(mm_root, "submod", "src", "main", "java", "com", "acme")
+        os.makedirs(mm_v, exist_ok=True)
+        os.makedirs(mm_sub_java, exist_ok=True)
+        with open(os.path.join(mm_root, "settings.gradle.kts"), "w", encoding="utf-8") as f:
+            f.write("include(\":submod\")\n")
+        with open(os.path.join(mm_root, "submod", "build.gradle.kts"), "w", encoding="utf-8") as f:
+            f.write("plugins { java }\n")
+        with open(os.path.join(mm_v, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"idleEditMaxLines": 0, "blockIdleBranching": True}, f)
+        with open(os.path.join(mm_v, "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"phase": "IDLE", "idleEditedLines": 0}, f)
+        with open(os.path.join(mm_v, "locks.json"), "w", encoding="utf-8") as f:
+            json.dump({"capsules": {}}, f)
+        p_mm = self._run_hook(["pre-tool"], {
+            "cwd": mm_root,
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": "submod/src/main/java/com/acme/Foo.java", "Content": "class Foo {}"},
+            },
+        }, cwd=mm_root)
+        self.assertEqual(json.loads(p_mm.stdout)["decision"], "deny")
+
+        # Orphan $HOME/.vericode with idleEditMaxLines=0 must not hijack $HOME/projects/app/Foo.java
+        fake_home = os.path.join(self.ws, "fake_home")
+        fake_home_v = os.path.join(fake_home, ".vericode")
+        os.makedirs(fake_home_v, exist_ok=True)
+        with open(os.path.join(fake_home_v, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"idleEditMaxLines": 0, "blockIdleBranching": True}, f)
+        with open(os.path.join(fake_home_v, "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"phase": "IDLE", "idleEditedLines": 0}, f)
+        proj_java = os.path.join(fake_home, "projects", "app", "src", "Foo.java")
+        os.makedirs(os.path.dirname(proj_java), exist_ok=True)
+        p_home = self._run_hook(["pre-tool"], {
+            "cwd": fake_home,
+            "toolCall": {"name": "write_file", "args": {"Path": proj_java, "Content": "class Foo {}"}},
+        }, cwd=fake_home, env={"HOME": fake_home})
+        self.assertEqual(json.loads(p_home.stdout)["decision"], "allow")
+
+        # Shell command from umbrella targeting child .vericode/ is still blocked
+        p_shell = self._run_hook(["pre-tool"], {
+            "cwd": umbrella,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "rm -f shift-profile/service/.vericode/locks.json"}},
+        }, cwd=umbrella)
+        self.assertEqual(json.loads(p_shell.stdout)["decision"], "deny")
+
+    def test_spec_draft_auto_transition_allows_stubs_and_keeps_certified_locked(self):
+        child = os.path.join(self.ws, "svc")
+        child_v = os.path.join(child, ".vericode")
+        os.makedirs(os.path.join(child_v, "specs"), exist_ok=True)
+        os.makedirs(os.path.join(child, "src", "main", "java", "com", "acme"), exist_ok=True)
+        with open(os.path.join(child_v, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"idleEditMaxLines": 20, "blockIdleBranching": True}, f)
+        with open(os.path.join(child_v, "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"phase": "IDLE", "idleEditedLines": 11, "activeCapsuleId": None}, f)
+        with open(os.path.join(child_v, "locks.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "capsules": {
+                    "CertifiedCap": {
+                        "capsuleId": "CertifiedCap",
+                        "targetClassFile": "src/main/java/com/acme/CertifiedCap.java",
+                        "specPath": ".vericode/specs/CertifiedCap.yaml",
+                        "harnessPath": ".vericode/harnesses/CertifiedCapCheck.java",
+                        "fileSha256": {},
+                    }
+                }
+            }, f)
+
+        # Writing specs/MyTask.yaml auto-transitions to SPEC_DRAFT
+        p_spec = self._run_hook(["pre-tool"], {
+            "cwd": child,
+            "toolCall": {"name": "write_file", "args": {"Path": ".vericode/specs/MyTask.yaml", "Content": "capsule: MyTask\n"}},
+        }, cwd=child)
+        self.assertEqual(json.loads(p_spec.stdout)["decision"], "allow")
+        with open(os.path.join(child_v, "state.json"), "r", encoding="utf-8") as f:
+            st = json.load(f)
+        self.assertEqual(st["phase"], "SPEC_DRAFT")
+        self.assertEqual(st["activeCapsuleId"], "MyTask")
+        self.assertEqual(st["idleEditedLines"], 0)
+
+        # 30-line .java stub succeeds in SPEC_DRAFT without hitting IDLE edit budget
+        stub_code = "package com.acme;\npublic class MyTask {\n" + "\n".join([f"  int f{i};" for i in range(28)]) + "\n}\n"
+        p_stub = self._run_hook(["pre-tool"], {
+            "cwd": child,
+            "toolCall": {"name": "write_file", "args": {"Path": "src/main/java/com/acme/MyTask.java", "Content": stub_code}},
+        }, cwd=child)
+        self.assertEqual(json.loads(p_stub.stdout)["decision"], "allow")
+
+        # Already-certified capsule files remain strictly blocked in SPEC_DRAFT
+        p_cert = self._run_hook(["pre-tool"], {
+            "cwd": child,
+            "toolCall": {"name": "write_file", "args": {"Path": "src/main/java/com/acme/CertifiedCap.java", "Content": "class CertifiedCap {}"}},
+        }, cwd=child)
+        self.assertEqual(json.loads(p_cert.stdout)["decision"], "deny")
+
+        # Fresh child project where .vericode/ does NOT exist yet on disk
+        fresh = os.path.join(self.ws, "fresh-svc")
+        os.makedirs(os.path.join(fresh, "src", "main", "java", "com", "acme"), exist_ok=True)
+        with open(os.path.join(fresh, "build.gradle"), "w", encoding="utf-8") as f:
+            f.write("plugins { id 'java' }\n")
+        p_fresh_spec = self._run_hook(["pre-tool"], {
+            "cwd": fresh,
+            "toolCall": {"name": "write_file", "args": {"Path": ".vericode/specs/NewTask.yaml", "Content": "capsule: NewTask\n"}},
+        }, cwd=fresh)
+        self.assertEqual(json.loads(p_fresh_spec.stdout)["decision"], "allow")
+        with open(os.path.join(fresh, ".vericode", "state.json"), "r", encoding="utf-8") as f:
+            fresh_st = json.load(f)
+        self.assertEqual(fresh_st["phase"], "SPEC_DRAFT")
+        self.assertEqual(fresh_st["activeCapsuleId"], "NewTask")
+        self.assertEqual(fresh_st["idleEditedLines"], 0)
+        p_fresh_stub = self._run_hook(["pre-tool"], {
+            "cwd": fresh,
+            "toolCall": {"name": "write_file", "args": {"Path": "src/main/java/com/acme/NewTask.java", "Content": stub_code}},
+        }, cwd=fresh)
+        self.assertEqual(json.loads(p_fresh_stub.stdout)["decision"], "allow")
+
+    def test_active_workspaces_registry_on_stop_and_on_prompt_from_umbrella(self):
+        vault_dir = os.path.join(self.ws, "vault")
+        os.makedirs(vault_dir, exist_ok=True)
+        umbrella = os.path.join(self.ws, "umbrella")
+        child = os.path.join(umbrella, "shift-profile", "service")
+        child_v = os.path.join(child, ".vericode")
+        os.makedirs(child_v, exist_ok=True)
+        with open(os.path.join(child_v, "locks.json"), "w", encoding="utf-8") as f:
+            json.dump({"capsules": {"Cap1": {"targetClassFile": "src/Cap1.java"}}}, f)
+        with open(os.path.join(child_v, "state.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "activeCapsuleId": "Cap1",
+                "phase": "LOCKED_IMPL",
+                "continuationActive": False,
+                "targetClassFile": "src/Cap1.java",
+            }, f)
+        with open(os.path.join(vault_dir, "active-workspaces.json"), "w", encoding="utf-8") as f:
+            json.dump({child: "LOCKED_IMPL"}, f)
+
+        # on-stop from umbrella cwd blocks for active child in LOCKED_IMPL and names child path
+        p_stop = self._run_hook(["on-stop"], {"hookEventName": "Stop", "cwd": umbrella}, cwd=umbrella, env={"VERICODE_VAULT_DIR": vault_dir})
+        self.assertEqual(p_stop.returncode, 0)
+        stop_out = json.loads(p_stop.stdout)
+        self.assertEqual(stop_out["decision"], "continue")
+        self.assertIn("shift-profile/service", stop_out["reason"])
+
+        # on-prompt from umbrella cwd unlocks active child in AWAITING_HUMAN
+        with open(os.path.join(child_v, "state.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "activeCapsuleId": "Cap1",
+                "phase": "AWAITING_HUMAN",
+                "attempt": 3,
+                "continuationActive": True,
+                "awaitingReason": "3 failed attempts",
+            }, f)
+        p_prompt = self._run_hook(["on-prompt"], {
+            "hookEventName": "PreInvocation",
+            "invocationNum": 1,
+            "cwd": umbrella,
+            "lastUserInput": "unlock",
+        }, cwd=umbrella, env={"VERICODE_VAULT_DIR": vault_dir})
+        self.assertEqual(p_prompt.returncode, 0)
+        with open(os.path.join(child_v, "state.json"), "r", encoding="utf-8") as f:
+            st = json.load(f)
+        self.assertEqual(st["phase"], "SPEC_DRAFT")
+        self.assertFalse(st["continuationActive"])
+        self.assertIsNone(st["awaitingReason"])
+        with open(os.path.join(child_v, "locks.json"), "r", encoding="utf-8") as f:
+            self.assertNotIn("Cap1", json.load(f)["capsules"])
+        with open(os.path.join(vault_dir, "active-workspaces.json"), "r", encoding="utf-8") as f:
+            self.assertEqual(json.load(f).get(os.path.realpath(child)), "SPEC_DRAFT")
 
 
 if __name__ == "__main__":
