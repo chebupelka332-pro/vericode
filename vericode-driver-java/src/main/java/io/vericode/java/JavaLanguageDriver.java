@@ -85,6 +85,10 @@ public class JavaLanguageDriver implements LanguageDriver {
         if (Files.isDirectory(root.resolve("src/main/java"))) {
             return true;
         }
+        String userHome = System.getProperty("user.home");
+        if (userHome != null && !userHome.isBlank() && root.equals(Path.of(userHome).toAbsolutePath().normalize())) {
+            return false;
+        }
         if (!hasJavaDirectlyOrUnderSrc(root)) {
             return false;
         }

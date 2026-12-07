@@ -205,7 +205,11 @@ public final class McpStdioServer {
 
     private Path workspace(JsonNode args) {
         String root = args.path("workspaceRoot").asText("");
-        return root.isBlank() ? defaultWorkspaceRoot : Path.of(root);
+        if (root.isBlank()) {
+            return defaultWorkspaceRoot;
+        }
+        Path candidate = Path.of(root);
+        return candidate.isAbsolute() ? candidate.normalize() : defaultWorkspaceRoot.resolve(candidate).normalize();
     }
 
     private static String required(JsonNode args, String field) {
