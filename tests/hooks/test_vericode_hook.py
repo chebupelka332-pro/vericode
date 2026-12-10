@@ -945,6 +945,80 @@ if (!rejected) process.exit(1);
         with open(os.path.join(vault_dir, "active-workspaces.json"), "r", encoding="utf-8") as f:
             self.assertEqual(json.load(f).get(os.path.realpath(child)), "SPEC_DRAFT")
 
+    def _pre_tool(self, cwd, name, args):
+        proc = self._run_hook(["pre-tool"], {"cwd": cwd, "toolCall": {"name": name, "args": args}}, cwd=cwd)
+        return json.loads(proc.stdout)["decision"]
+
+    def test_go_mod_boundary_under_go_work_umbrella_enters_spec_draft(self):
+        umbrella = os.path.join(self.ws, "gowork")
+        mod = os.path.join(umbrella, "billing")
+        os.makedirs(os.path.join(umbrella, ".vericode"), exist_ok=True)
+        os.makedirs(mod, exist_ok=True)
+        with open(os.path.join(umbrella, "go.work"), "w", encoding="utf-8") as f:
+            f.write("go 1.22\nuse ./billing\n")
+        with open(os.path.join(mod, "go.mod"), "w", encoding="utf-8") as f:
+            f.write("module example.com/billing\n\ngo 1.22\n")
+
+        decision = self._pre_tool(mod, "write_file", {
+            "Path": ".vericode/harnesses/Refund_check_test.go",
+            "Content": "package billing\n",
+        })
+        self.assertEqual(decision, "allow")
+        with open(os.path.join(mod, ".vericode", "state.json"), "r", encoding="utf-8") as f:
+            st = json.load(f)
+        self.assertEqual(st["phase"], "SPEC_DRAFT")
+        self.assertEqual(st["activeCapsuleId"], "Refund")
+        self.assertFalse(os.path.exists(os.path.join(umbrella, ".vericode", "state.json")))
+
+    def test_go_vs_go_test_files_under_idle_edit_max_lines(self):
+        os.makedirs(os.path.join(self.ws, "internal", "billing"), exist_ok=True)
+        with open(os.path.join(self.ws, "go.mod"), "w", encoding="utf-8") as f:
+            f.write("module example.com/m\n")
+        src = "internal/billing/refund.go"
+        test_src = "internal/billing/refund_test.go"
+
+        self._write_json("config.json", {"idleEditMaxLines": 0, "blockIdleBranching": True})
+        self.assertEqual(self._pre_tool(self.ws, "edit_file", {"Path": src, "Replacement": "var x = 1"}), "deny")
+        self.assertEqual(self._pre_tool(self.ws, "edit_file", {"Path": test_src, "Replacement": "var x = 1"}), "allow")
+        self.assertEqual(self._pre_tool(self.ws, "run_command", {"CommandLine": f"echo hi > {src}"}), "deny")
+        self.assertEqual(self._pre_tool(self.ws, "run_command", {"CommandLine": f"echo hi > {test_src}"}), "allow")
+        self.assertEqual(self._pre_tool(self.ws, "run_command", {"CommandLine": f"sed -i s/a/b/ {src}"}), "deny")
+        self.assertEqual(self._pre_tool(self.ws, "run_command", {"CommandLine": "python3 -c \"open('internal/billing/refund.go','w')\""}), "deny")
+
+        self._write_json("config.json", {"idleEditMaxLines": 20, "blockIdleBranching": True})
+        self._write_json("state.json", {"phase": "IDLE", "idleEditedLines": 0})
+        self.assertEqual(self._pre_tool(self.ws, "edit_file", {"Path": src, "Replacement": "var x = 1"}), "allow")
+        big = "\n".join(f"var v{i} = {i}" for i in range(30))
+        self.assertEqual(self._pre_tool(self.ws, "edit_file", {"Path": src, "Replacement": big}), "deny")
+        self.assertEqual(self._pre_tool(self.ws, "edit_file", {"Path": test_src, "Replacement": big}), "allow")
+
+    def test_go_block_idle_branching_without_false_positives(self):
+        os.makedirs(os.path.join(self.ws, "pkg"), exist_ok=True)
+        with open(os.path.join(self.ws, "go.mod"), "w", encoding="utf-8") as f:
+            f.write("module example.com/m\n")
+        src = "pkg/calc.go"
+
+        def attempt(text):
+            self._write_json("state.json", {"phase": "IDLE", "idleEditedLines": 0})
+            return self._pre_tool(self.ws, "edit_file", {"Path": src, "Replacement": text})
+
+        for blocked in (
+            "if err != nil {\n\treturn err\n}",
+            "for _, v := range items {\n\t_ = v\n}",
+            "switch mode {\n}",
+            "select {\n}",
+        ):
+            self.assertEqual(attempt(blocked), "deny", blocked)
+
+        for allowed in (
+            "// check if value is valid for select user",
+            'msg := "if switch for select"',
+            "raw := `if switch for select`",
+            "/* if for */ x := 1",
+            "notify := 1\nformat := 2",
+        ):
+            self.assertEqual(attempt(allowed), "allow", allowed)
+
 
 if __name__ == "__main__":
     unittest.main()
