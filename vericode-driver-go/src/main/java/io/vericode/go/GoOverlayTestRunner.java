@@ -204,6 +204,8 @@ public final class GoOverlayTestRunner {
         Path realPkgDir = toRealPathOrNormalized(realCapsuleFile.getParent());
         String capsuleRel = toRelativeSlash(realWorkspace, realCapsuleFile);
 
+        String checkRel = toRelativeSlash(realWorkspace, realCheckFile);
+
         Map<String, String> env = new LinkedHashMap<>(toolchainEnv.buildGoEnv(realWorkspace));
         env.put("VERICODE_PBT_TRIES", String.valueOf(pbtTries > 0 ? pbtTries : 250));
         if (extraEnv != null) {
@@ -218,7 +220,7 @@ public final class GoOverlayTestRunner {
                 true
         );
 
-        return parseTestExecutionOutput(spec, realCheckFile, realCapsuleFile, capsuleRel, outcome);
+        return parseTestExecutionOutput(spec, realCheckFile, checkRel, realCapsuleFile, capsuleRel, outcome);
     }
 
     public Path requireGoBinary() {
@@ -407,6 +409,7 @@ public final class GoOverlayTestRunner {
     private static OverlayTestResult parseTestExecutionOutput(
             PassportSpec spec,
             Path realCheckFile,
+            String checkRel,
             Path realCapsuleFile,
             String capsuleRel,
             ProcessOutcome outcome
@@ -558,7 +561,7 @@ public final class GoOverlayTestRunner {
             violations.add(new ViolationItem(
                     "CONTRACT_PBT",
                     "No contract checks were executed",
-                    toRelativeSlash(realCheckFile.getParent(), realCheckFile),
+                    checkRel,
                     1,
                     Map.of(),
                     "Ensure harness contains Test* functions using vcForAll or testing.T assertions."
@@ -640,7 +643,11 @@ public final class GoOverlayTestRunner {
             Matcher m = linePattern.matcher(line);
             while (m.find()) {
                 String f = m.group(1).replace('\\', '/');
-                if (f.endsWith(capsuleRel) || f.endsWith(capsuleFileName) || f.endsWith("override_capsule.go")) {
+                if (f.equals(capsuleRel)
+                        || f.equals(capsuleFileName)
+                        || f.endsWith("/" + capsuleFileName)
+                        || f.equals("override_capsule.go")
+                        || f.endsWith("/override_capsule.go")) {
                     int n = parsePositiveInt(m.group(2), 1);
                     if (n > 0) {
                         return n;

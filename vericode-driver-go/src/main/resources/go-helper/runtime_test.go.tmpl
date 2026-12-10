@@ -146,18 +146,19 @@ func vcEmitDone(t *testing.T, ruleID string, tries int) {
 
 func vcEmitFailAndFatal(t *testing.T, ruleID string, counterexample any, msg string) {
 	t.Helper()
-	cexBytes, err := json.Marshal(counterexample)
+	sanitized := vcSanitizeForJSON(reflect.ValueOf(counterexample), 0)
+	cexBytes, err := json.Marshal(sanitized)
 	if err != nil {
 		cexBytes = []byte("{}")
 	}
 	payload := struct {
-		RuleID         string `json:"ruleId"`
-		Counterexample any    `json:"counterexample"`
-		Message        string `json:"message"`
-		TestName       string `json:"testName"`
+		RuleID         string          `json:"ruleId"`
+		Counterexample json.RawMessage `json:"counterexample"`
+		Message        string          `json:"message"`
+		TestName       string          `json:"testName"`
 	}{
 		RuleID:         ruleID,
-		Counterexample: counterexample,
+		Counterexample: json.RawMessage(cexBytes),
 		Message:        msg,
 		TestName:       t.Name(),
 	}
@@ -165,6 +166,98 @@ func vcEmitFailAndFatal(t *testing.T, ruleID string, counterexample any, msg str
 		fmt.Printf("VERICODE_FAIL_JSON:%s\n", string(b))
 	}
 	t.Fatalf("[rule %s] %s (shrunk input: %s)", ruleID, msg, string(cexBytes))
+}
+
+func vcSanitizeForJSON(v reflect.Value, depth int) any {
+	if !v.IsValid() || depth > 8 {
+		return nil
+	}
+	switch v.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		if v.IsNil() {
+			return nil
+		}
+		return vcSanitizeForJSON(v.Elem(), depth+1)
+	case reflect.Bool:
+		return v.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return v.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return v.Uint()
+	case reflect.Float32, reflect.Float64:
+		f := v.Float()
+		if math.IsNaN(f) {
+			return "NaN"
+		}
+		if math.IsInf(f, 1) {
+			return "+Inf"
+		}
+		if math.IsInf(f, -1) {
+			return "-Inf"
+		}
+		return f
+	case reflect.Complex64, reflect.Complex128:
+		return fmt.Sprint(v.Complex())
+	case reflect.String:
+		return v.String()
+	case reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		return fmt.Sprintf("<%s>", v.Type().String())
+	case reflect.Slice:
+		if v.IsNil() {
+			return nil
+		}
+		out := make([]any, v.Len())
+		for i := 0; i < v.Len(); i++ {
+			out[i] = vcSanitizeForJSON(v.Index(i), depth+1)
+		}
+		return out
+	case reflect.Array:
+		out := make([]any, v.Len())
+		for i := 0; i < v.Len(); i++ {
+			out[i] = vcSanitizeForJSON(v.Index(i), depth+1)
+		}
+		return out
+	case reflect.Map:
+		if v.IsNil() {
+			return nil
+		}
+		out := make(map[string]any, v.Len())
+		for _, k := range v.MapKeys() {
+			keyStr := fmt.Sprint(vcSanitizeForJSON(k, depth+1))
+			out[keyStr] = vcSanitizeForJSON(v.MapIndex(k), depth+1)
+		}
+		return out
+	case reflect.Struct:
+		t := v.Type()
+		out := make(map[string]any)
+		exportedCount := 0
+		for i := 0; i < t.NumField(); i++ {
+			sf := t.Field(i)
+			if !sf.IsExported() {
+				continue
+			}
+			exportedCount++
+			name := sf.Name
+			if tag := sf.Tag.Get("json"); tag != "" {
+				tagName := strings.Split(tag, ",")[0]
+				if tagName == "-" {
+					continue
+				}
+				if tagName != "" {
+					name = tagName
+				}
+			}
+			out[name] = vcSanitizeForJSON(v.Field(i), depth+1)
+		}
+		if exportedCount == 0 && v.CanInterface() {
+			if s, ok := v.Interface().(fmt.Stringer); ok {
+				return s.String()
+			}
+		}
+		return out
+	default:
+		return fmt.Sprintf("<%s>", v.Type().String())
+	}
 }
 
 func vcRunTrial[T any](fn func(c *VcCheck, in T), in T) (failed bool, msg string) {

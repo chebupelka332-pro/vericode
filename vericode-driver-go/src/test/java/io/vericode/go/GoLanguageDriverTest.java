@@ -762,4 +762,78 @@ class GoLanguageDriverTest {
                 .isEqualTo(VerifyStatus.PASSED);
         assertThat(Files.isDirectory(root.resolve(".vericode/cache/go-build"))).isTrue();
     }
+
+    @Test
+    void nonFiniteFloatAndNonJsonFieldsCounterexampleEmitsValidVericodeFailJson() throws IOException {
+        scaffoldModuleBase();
+        write("internal/billing/refund_capsule.go", """
+                package billing
+
+                import "example.com/billing/internal/ports"
+
+                type RefundCommand struct {
+                    OrderID string
+                    Amount  int64
+                }
+
+                type RefundReceipt struct {
+                    OrderID  string
+                    Refunded int64
+                }
+
+                func ExecuteRefund(cmd RefundCommand, port ports.OrderPort) (RefundReceipt, error) {
+                    return RefundReceipt{OrderID: cmd.OrderID, Refunded: cmd.Amount}, nil
+                }
+                """);
+        Path checkFile = write(".vericode/harnesses/RefundOrder_check_test.go", """
+                package billing
+
+                import (
+                    "math"
+                    "testing"
+                )
+
+                //vericode:rule R1
+                func TestNonFiniteCounterexample(t *testing.T) {
+                    bad := struct {
+                        NaNVal float64
+                        InfVal float64
+                        NegInf float64
+                        Fn     func()
+                        Counts map[int]string
+                    }{
+                        NaNVal: math.NaN(),
+                        InfVal: math.Inf(1),
+                        NegInf: math.Inf(-1),
+                        Fn:     func() {},
+                        Counts: map[int]string{1: "a"},
+                    }
+                    vcEmitFailAndFatal(t, "R1", bad, "non-finite failure")
+                }
+
+                //vericode:rule R2
+                func TestR2Pass(t *testing.T) {
+                    t.Log("ok")
+                }
+                """);
+
+        VerificationConfig verifyConfig = new VerificationConfig(
+                List.of("."), ".", 20, 0.85, false, false);
+        VerificationReport report = driver.runVerification(
+                root, driver.defaultConfig(ProjectMode.SOLO), refundSpec(), checkFile, verifyConfig);
+
+        assertThat(report.status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(report.failedGate()).isEqualTo(VerifyGate.CONTRACT_PBT);
+        ViolationItem r1 = report.violations().stream()
+                .filter(v -> v.ruleId().equals("R1"))
+                .findFirst()
+                .orElseThrow();
+        assertThat(r1.ruleText()).isEqualTo("Cash refund must not exceed cashPaid");
+        assertThat(r1.minimalCounterexample())
+                .containsEntry("NaNVal", "NaN")
+                .containsEntry("InfVal", "+Inf")
+                .containsEntry("NegInf", "-Inf")
+                .containsKey("Fn")
+                .containsKey("Counts");
+    }
 }

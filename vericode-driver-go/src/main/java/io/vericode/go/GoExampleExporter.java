@@ -94,7 +94,7 @@ public final class GoExampleExporter {
         }
         String stripped = GoOverlayTestRunner.stripGoComments(capsuleSrc);
         String quoted = Pattern.quote(entryMethod.trim());
-        Pattern funcPattern = Pattern.compile("(?m)^func\\s+" + quoted + "\\s*(?:\\[|\\()");
+        Pattern funcPattern = Pattern.compile("(?m)^func\\s+" + quoted + "\\s*\\(");
         if (funcPattern.matcher(stripped).find()) {
             return entryMethod.trim();
         }
