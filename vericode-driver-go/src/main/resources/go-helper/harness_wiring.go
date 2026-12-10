@@ -251,7 +251,7 @@ func runCheckWiring(raw []byte) (ViolationsResponse, error) {
 		return ViolationsResponse{Violations: []ViolationItem{}}, nil
 	}
 
-	capsulePath := resolveCapsulePath(req.WorkspaceRoot, req.Spec.TargetClass)
+	capsulePath := resolveCapsulePath(req.WorkspaceRoot, req.Spec)
 	loader := newModuleTypeLoader(req.WorkspaceRoot)
 	capsulePkgImport, capsulePkgName, capsuleRecvType := inspectCapsuleEntryTarget(loader, capsulePath, req.Spec.EntryMethod)
 	capsuleRelDir := filepath.ToSlash(filepath.Dir(toRelativeSlash(req.WorkspaceRoot, capsulePath)))
@@ -326,14 +326,64 @@ func runCheckWiring(raw []byte) (ViolationsResponse, error) {
 	return ViolationsResponse{Violations: violations}, nil
 }
 
-func resolveCapsulePath(workspaceRoot, targetClass string) string {
-	if targetClass == "" {
+func resolveCapsulePath(workspaceRoot string, spec *PassportSpec) string {
+	if spec == nil {
 		return ""
 	}
-	if filepath.IsAbs(targetClass) {
-		return targetClass
+	raw := strings.TrimSpace(strings.ReplaceAll(spec.TargetClass, `\`, `/`))
+	for strings.HasPrefix(raw, "./") {
+		raw = raw[2:]
 	}
-	return filepath.Join(workspaceRoot, filepath.FromSlash(targetClass))
+	if raw == "" {
+		return ""
+	}
+	var candidate string
+	if filepath.IsAbs(raw) {
+		candidate = filepath.Clean(raw)
+	} else {
+		candidate = filepath.Join(workspaceRoot, filepath.FromSlash(raw))
+	}
+	info, err := os.Stat(candidate)
+	if err != nil || !info.IsDir() {
+		return candidate
+	}
+	return resolveCapsuleInDir(candidate, spec.EntryMethod)
+}
+
+func resolveCapsuleInDir(dir, entryMethod string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return dir
+	}
+	var goFiles []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			goFiles = append(goFiles, filepath.Join(dir, name))
+		}
+	}
+	if len(goFiles) == 0 {
+		return dir
+	}
+	sort.Strings(goFiles)
+	if strings.TrimSpace(entryMethod) != "" {
+		fset := token.NewFileSet()
+		for _, f := range goFiles {
+			parsed, parseErr := parser.ParseFile(fset, f, nil, 0)
+			if parseErr != nil {
+				continue
+			}
+			for _, decl := range parsed.Decls {
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == entryMethod {
+					return f
+				}
+			}
+		}
+	}
+	return goFiles[0]
 }
 
 func inspectCapsuleEntryTarget(loader *moduleTypeLoader, capsulePath, entryMethod string) (string, string, string) {

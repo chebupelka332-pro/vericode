@@ -49,7 +49,7 @@ var forbiddenStdImportPrefixes = []string{
 
 var forbiddenTimeCalls = map[string]bool{
 	"Now": true, "Since": true, "Until": true, "Sleep": true,
-	"After": true, "Tick": true, "NewTimer": true, "NewTicker": true,
+	"After": true, "AfterFunc": true, "Tick": true, "NewTimer": true, "NewTicker": true,
 }
 
 var forbiddenFrameworkPrefixes = []string{
@@ -123,6 +123,10 @@ func checkForbiddenImports(fset *token.FileSet, file *ast.File, v *violationSet)
 	for _, imp := range file.Imports {
 		impPath := strings.Trim(imp.Path.Value, `"`)
 		line := fset.Position(imp.Pos()).Line
+		if impPath == "time" && imp.Name != nil && imp.Name.Name == "." {
+			v.add("VC-PURE-03", "Dot-import of time package is forbidden inside a capsule", line,
+				"Remove dot-import of time and inject current time via a ClockPort interface parameter")
+		}
 		if isForbiddenStdImport(impPath) {
 			v.add("VC-PURE-03", "Forbidden non-deterministic or I/O import: "+impPath, line,
 				"Remove import "+impPath+" and inject external effects via an explicit interface port")
@@ -374,6 +378,8 @@ func walkPurityNode(
 					fset.Position(node.Pos()).Line,
 					"Remove channel operations from the pure capsule")
 			}
+		case *ast.SelectorExpr:
+			checkForbiddenTimeSelector(node, fset, loaded, importAliases, v)
 		case *ast.CallExpr:
 			checkForbiddenCalls(node, fset, loaded, importAliases, allowedEffects, hints, v)
 		case *ast.AssignStmt:
@@ -386,6 +392,7 @@ func walkPurityNode(
 						"Use value structs; 'nil' is only allowed for error returns (return out, nil / return nil, err) and == nil / != nil checks")
 				}
 			}
+			checkForbiddenTimeIdent(node, fset, loaded, v)
 		}
 		return true
 	})
@@ -497,16 +504,54 @@ func checkForbiddenCalls(
 		}
 	case *ast.SelectorExpr:
 		if pkgIdent, ok := fun.X.(*ast.Ident); ok {
-			if impPath, exists := importAliases[pkgIdent.Name]; exists && isPackageIdent(pkgIdent, loaded) {
-				if impPath == "time" && forbiddenTimeCalls[fun.Sel.Name] {
-					v.add("VC-PURE-03", "Non-deterministic call time."+fun.Sel.Name+"() is forbidden inside a capsule",
-						fset.Position(call.Pos()).Line,
-						"Inject current time via a ClockPort interface parameter")
-				}
+			if _, exists := importAliases[pkgIdent.Name]; exists && isPackageIdent(pkgIdent, loaded) {
 				return
 			}
 		}
 		checkEffectPortCall(fun, fset, loaded, allowedEffects, hints, v)
+	}
+}
+
+func reportForbiddenTime(name string, line int, v *violationSet) {
+	v.add("VC-PURE-03", "Non-deterministic time."+name+" reference is forbidden inside a capsule",
+		line,
+		"Inject current time via a ClockPort interface parameter")
+}
+
+func checkForbiddenTimeSelector(
+	sel *ast.SelectorExpr,
+	fset *token.FileSet,
+	loaded *loadedPackage,
+	importAliases map[string]string,
+	v *violationSet,
+) {
+	if sel == nil || sel.Sel == nil || !forbiddenTimeCalls[sel.Sel.Name] {
+		return
+	}
+	if pkgIdent, ok := sel.X.(*ast.Ident); ok {
+		if impPath, exists := importAliases[pkgIdent.Name]; exists && impPath == "time" && isPackageIdent(pkgIdent, loaded) {
+			reportForbiddenTime(sel.Sel.Name, fset.Position(sel.Pos()).Line, v)
+			return
+		}
+	}
+	if loaded != nil && loaded.info != nil {
+		if obj := loaded.info.Uses[sel.Sel]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "time" {
+			reportForbiddenTime(sel.Sel.Name, fset.Position(sel.Pos()).Line, v)
+		}
+	}
+}
+
+func checkForbiddenTimeIdent(
+	ident *ast.Ident,
+	fset *token.FileSet,
+	loaded *loadedPackage,
+	v *violationSet,
+) {
+	if ident == nil || loaded == nil || loaded.info == nil {
+		return
+	}
+	if obj := loaded.info.Uses[ident]; obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "time" && forbiddenTimeCalls[obj.Name()] {
+		reportForbiddenTime(obj.Name(), fset.Position(ident.Pos()).Line, v)
 	}
 }
 

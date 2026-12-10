@@ -121,19 +121,21 @@ public class GoLanguageDriver implements LanguageDriver {
         if (!Files.isDirectory(root)) {
             return List.of();
         }
+        Path realRoot = GoOverlayTestRunner.toRealPathOrNormalized(root);
 
         List<Path> scanRoots = resolveScanRoots(root, config);
         Set<Path> found = new LinkedHashSet<>();
 
         for (Path scanRoot : scanRoots) {
+            Path walkRoot = GoOverlayTestRunner.toRealPathOrNormalized(scanRoot);
             try {
-                Files.walkFileTree(scanRoot, new SimpleFileVisitor<>() {
+                Files.walkFileTree(walkRoot, new SimpleFileVisitor<>() {
                     @Override
                     public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                        if (Files.isSymbolicLink(dir)) {
+                        if (!dir.equals(walkRoot) && Files.isSymbolicLink(dir)) {
                             return FileVisitResult.SKIP_SUBTREE;
                         }
-                        if (!dir.equals(root)) {
+                        if (!dir.equals(realRoot)) {
                             String name = dir.getFileName() == null ? "" : dir.getFileName().toString();
                             if (name.startsWith(".") || SKIPPED_DIRS.contains(name)) {
                                 return FileVisitResult.SKIP_SUBTREE;
@@ -150,7 +152,7 @@ public class GoLanguageDriver implements LanguageDriver {
                         if (!Files.isSymbolicLink(file) && attrs.isRegularFile()) {
                             String name = file.getFileName().toString();
                             if (name.endsWith(".go") && !name.endsWith("_test.go")) {
-                                found.add(file.toAbsolutePath().normalize());
+                                found.add(scanRoot.resolve(walkRoot.relativize(file)).normalize());
                             }
                         }
                         return FileVisitResult.CONTINUE;
@@ -410,9 +412,10 @@ public class GoLanguageDriver implements LanguageDriver {
         VericodeConfig effectiveConfig = mergeConfig(config, verifyConfig);
         Path targetFile = resolveTargetFile(realWorkspace, spec);
         String targetRel = GoOverlayTestRunner.toRelativeSlash(realWorkspace, targetFile);
+        PassportSpec resolvedSpec = withTargetClass(spec, targetRel);
 
         List<Path> goFiles = discoverSourceFiles(realWorkspace, effectiveConfig);
-        List<ViolationItem> wiringViolations = helperLauncher.checkWiringThinness(realWorkspace, goFiles, spec);
+        List<ViolationItem> wiringViolations = helperLauncher.checkWiringThinness(realWorkspace, goFiles, resolvedSpec);
         if (!wiringViolations.isEmpty()) {
             return new WiringReport(
                     VerifyStatus.FAILED,
@@ -606,12 +609,13 @@ public class GoLanguageDriver implements LanguageDriver {
         );
     }
 
-    private static Path resolveTargetFile(Path realWorkspace, PassportSpec spec) {
+    static Path resolveTargetFile(Path workspaceRoot, PassportSpec spec) {
+        Path realWorkspace = GoOverlayTestRunner.toRealPathOrNormalized(workspaceRoot);
         String rawTarget = spec.targetClass() == null ? "" : spec.targetClass().trim().replace('\\', '/');
         while (rawTarget.startsWith("./")) {
             rawTarget = rawTarget.substring(2);
         }
-        Path candidate = realWorkspace.resolve(rawTarget).normalize();
+        Path candidate = ensureContained(realWorkspace, realWorkspace.resolve(rawTarget), rawTarget);
         if (rawTarget.endsWith(".go") || Files.isRegularFile(candidate)) {
             return candidate;
         }
@@ -623,7 +627,7 @@ public class GoLanguageDriver implements LanguageDriver {
             );
             for (Path p : candidates) {
                 if (Files.isRegularFile(p)) {
-                    return p;
+                    return ensureContained(realWorkspace, p, rawTarget);
                 }
             }
             try (Stream<Path> files = Files.list(candidate)) {
@@ -637,12 +641,43 @@ public class GoLanguageDriver implements LanguageDriver {
                         .findFirst()
                         .orElse(null);
                 if (firstMatch != null) {
-                    return firstMatch;
+                    return ensureContained(realWorkspace, firstMatch, rawTarget);
                 }
             } catch (IOException ignored) {
             }
         }
         return candidate;
+    }
+
+    private static Path ensureContained(Path realWorkspace, Path resolved, String rawTarget) {
+        Path normalized = resolved.normalize();
+        if (!normalized.startsWith(realWorkspace)) {
+            throw new IllegalArgumentException("targetClass escapes workspaceRoot: " + rawTarget);
+        }
+        if (Files.exists(normalized)) {
+            try {
+                Path canonical = normalized.toRealPath();
+                if (!canonical.startsWith(realWorkspace)) {
+                    throw new IllegalArgumentException("targetClass resolves outside workspaceRoot: " + rawTarget);
+                }
+            } catch (IOException e) {
+                throw new IllegalArgumentException("Failed to resolve canonical path for targetClass: " + rawTarget, e);
+            }
+        }
+        return normalized;
+    }
+
+    private static PassportSpec withTargetClass(PassportSpec spec, String targetClass) {
+        return new PassportSpec(
+                spec.capsule(),
+                targetClass,
+                spec.entryMethod(),
+                spec.intent(),
+                spec.signature(),
+                spec.effects(),
+                spec.rules(),
+                spec.examples()
+        );
     }
 
     private static List<Path> resolveScanRoots(Path root, VericodeConfig config) {

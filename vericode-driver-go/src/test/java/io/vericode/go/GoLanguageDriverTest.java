@@ -31,6 +31,7 @@ import java.util.ServiceLoader;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class GoLanguageDriverTest {
 
@@ -835,5 +836,129 @@ class GoLanguageDriverTest {
                 .containsEntry("NegInf", "-Inf")
                 .containsKey("Fn")
                 .containsKey("Counts");
+    }
+
+    @Test
+    void directoryFormTargetClassFlagsThickAdapterInWiringCheck() throws IOException {
+        scaffoldModuleBase();
+        write("internal/billing/refund_capsule.go", """
+                package billing
+
+                import (
+                    "errors"
+                    "example.com/billing/internal/ports"
+                )
+
+                var ErrInvalidAmount = errors.New("invalid amount")
+
+                type RefundCommand struct {
+                    OrderID string
+                    Amount  int64
+                }
+
+                type RefundReceipt struct {
+                    OrderID  string
+                    Refunded int64
+                }
+
+                func ExecuteRefund(cmd RefundCommand, port ports.OrderPort) (RefundReceipt, error) {
+                    if cmd.Amount <= 0 {
+                        return RefundReceipt{}, ErrInvalidAmount
+                    }
+                    return RefundReceipt{OrderID: cmd.OrderID, Refunded: cmd.Amount}, nil
+                }
+                """);
+        write("internal/httpapi/bloated.go", """
+                package httpapi
+
+                import (
+                    "example.com/billing/internal/billing"
+                    "example.com/billing/internal/ports"
+                )
+
+                func HandleBatch(amounts []int64, port ports.OrderPort) error {
+                    for _, a := range amounts {
+                        if a > 0 && a < 100 && a != 10 && a != 20 {
+                            if _, err := billing.ExecuteRefund(billing.RefundCommand{OrderID: "o", Amount: a}, port); err != nil {
+                                return err
+                            }
+                        }
+                    }
+                    return nil
+                }
+                """);
+
+        PassportSpec dirTargetSpec = new PassportSpec(
+                "RefundOrder",
+                "internal/billing",
+                "ExecuteRefund",
+                refundSpec().intent(),
+                refundSpec().signature(),
+                refundSpec().effects(),
+                refundSpec().rules(),
+                refundSpec().examples()
+        );
+        VerificationConfig verifyConfig = new VerificationConfig(
+                List.of("."), ".", 50, 0.85, false, false);
+
+        WiringReport report = driver.runWiringCheck(
+                root, driver.defaultConfig(ProjectMode.SOLO), dirTargetSpec, verifyConfig);
+
+        assertThat(report.status()).isEqualTo(VerifyStatus.FAILED);
+        assertThat(report.failedGate()).isEqualTo(VerifyGate.WIRING_CHECK);
+        assertThat(report.violations()).extracting(ViolationItem::ruleId)
+                .contains("VC-WIRE-01", "VC-WIRE-02");
+    }
+
+    @Test
+    void discoverSourceFilesIndexesSymlinkedWorkspaceRootButSkipsNestedSymlinks() throws IOException {
+        Path outside = Files.createDirectories(root.resolve("outside"));
+        Path outsideFile = Files.writeString(outside.resolve("secret.go"), "package outside\n", StandardCharsets.UTF_8);
+
+        Path realWs = Files.createDirectories(root.resolve("real-ws"));
+        Files.writeString(realWs.resolve("go.mod"), "module example.com/sym\n\ngo 1.22\n", StandardCharsets.UTF_8);
+        Path pkgDir = Files.createDirectories(realWs.resolve("internal"));
+        Files.writeString(pkgDir.resolve("app.go"), "package sym\nfunc Hello() {}\n", StandardCharsets.UTF_8);
+        Files.writeString(pkgDir.resolve("app_test.go"), "package sym\n", StandardCharsets.UTF_8);
+        Files.createSymbolicLink(pkgDir.resolve("linked_dir"), outside);
+        Files.createSymbolicLink(pkgDir.resolve("linked_file.go"), outsideFile);
+
+        Path linkWs = Files.createSymbolicLink(root.resolve("link-ws"), realWs);
+
+        List<Path> discovered = driver.discoverSourceFiles(linkWs, driver.defaultConfig(ProjectMode.SOLO));
+        assertThat(discovered).containsExactly(linkWs.resolve("internal/app.go"));
+    }
+
+    @Test
+    void resolveTargetFileRejectsTraversalAndSymlinkEscapes() throws IOException {
+        Path outside = Files.createDirectories(root.resolve("outside"));
+        Path outsideGo = Files.writeString(outside.resolve("evil.go"), "package evil\n", StandardCharsets.UTF_8);
+
+        Path ws = Files.createDirectories(root.resolve("ws"));
+        Files.createDirectories(ws.resolve("internal"));
+        Files.createSymbolicLink(ws.resolve("internal/escape.go"), outsideGo);
+        Files.createSymbolicLink(ws.resolve("internal/escape_dir"), outside);
+
+        PassportSpec relTraversal = new PassportSpec(
+                "Evil", "../outside/evil.go", "Run", "Evil", null, List.of(), List.of(), List.of());
+        PassportSpec nestedTraversal = new PassportSpec(
+                "Evil", "internal/../../outside/evil.go", "Run", "Evil", null, List.of(), List.of(), List.of());
+        PassportSpec absTraversal = new PassportSpec(
+                "Evil", outsideGo.toAbsolutePath().toString(), "Run", "Evil", null, List.of(), List.of(), List.of());
+        PassportSpec symlinkFileEscape = new PassportSpec(
+                "Evil", "internal/escape.go", "Run", "Evil", null, List.of(), List.of(), List.of());
+        PassportSpec symlinkDirEscape = new PassportSpec(
+                "Evil", "internal/escape_dir", "Run", "Evil", null, List.of(), List.of(), List.of());
+
+        assertThatThrownBy(() -> GoLanguageDriver.resolveTargetFile(ws, relTraversal))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> GoLanguageDriver.resolveTargetFile(ws, nestedTraversal))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> GoLanguageDriver.resolveTargetFile(ws, absTraversal))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> GoLanguageDriver.resolveTargetFile(ws, symlinkFileEscape))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> GoLanguageDriver.resolveTargetFile(ws, symlinkDirEscape))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

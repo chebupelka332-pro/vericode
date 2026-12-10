@@ -339,6 +339,73 @@ class GoHelperLauncherTest {
     }
 
     @Test
+    void checkCapsulePurityFlagsDotImportTimeFunctionAliasingAndTimeAfterFunc() throws IOException {
+        Path ws = Files.createDirectories(tempDir.resolve("ws-purity-time"));
+        Files.writeString(ws.resolve("go.mod"), "module example.com/timecheck\n\ngo 1.22\n", StandardCharsets.UTF_8);
+
+        PassportSpec spec = new PassportSpec(
+                "TimeCheck",
+                "internal/billing/time_capsule.go",
+                "Evaluate",
+                "Check time purity",
+                new SignatureSpec("int64", "int64", "error", null),
+                List.of(),
+                List.of(new RuleDef("R1", "Pure")),
+                List.of()
+        );
+        GoHelperLauncher launcher = newIsolatedLauncher();
+
+        Path dotImportCapsule = ws.resolve("internal/billing/dot_time.go");
+        Files.createDirectories(dotImportCapsule.getParent());
+        Files.writeString(dotImportCapsule, """
+                package billing
+
+                import . "time"
+
+                func Evaluate(x int64) (Duration, error) {
+                    return Duration(x), nil
+                }
+                """, StandardCharsets.UTF_8);
+        List<ViolationItem> dotViolations = launcher.checkCapsulePurity(ws, dotImportCapsule, spec, VericodeConfig.defaults());
+        assertThat(dotViolations).extracting(ViolationItem::ruleId).contains("VC-PURE-03");
+
+        Path aliasCapsule = ws.resolve("internal/billing/alias_time.go");
+        Files.writeString(aliasCapsule, """
+                package billing
+
+                import t "time"
+
+                func Evaluate(x int64) (int64, error) {
+                    fn := t.Now
+                    now := fn()
+                    return x + now.UnixNano(), nil
+                }
+                """, StandardCharsets.UTF_8);
+        List<ViolationItem> aliasViolations = launcher.checkCapsulePurity(ws, aliasCapsule, spec, VericodeConfig.defaults());
+        assertThat(aliasViolations).extracting(ViolationItem::ruleId).containsExactly("VC-PURE-03");
+        assertThat(aliasViolations.get(0).line()).isEqualTo(6);
+
+        Path afterFuncCapsule = ws.resolve("internal/billing/afterfunc_time.go");
+        Files.writeString(afterFuncCapsule, """
+                package billing
+
+                import "time"
+
+                func Evaluate(x int64) (int64, error) {
+                    cb := time.AfterFunc
+                    timer := cb(time.Second, func() {})
+                    if timer != nil {
+                        return x + 1, nil
+                    }
+                    return x, nil
+                }
+                """, StandardCharsets.UTF_8);
+        List<ViolationItem> afterFuncViolations = launcher.checkCapsulePurity(ws, afterFuncCapsule, spec, VericodeConfig.defaults());
+        assertThat(afterFuncViolations).extracting(ViolationItem::ruleId).containsExactly("VC-PURE-03");
+        assertThat(afterFuncViolations.get(0).line()).isEqualTo(6);
+    }
+
+    @Test
     void checkHarnessCoverageAndCheckWiringAndResolveProtectedPaths() throws IOException {
         Path ws = Files.createDirectories(tempDir.resolve("ws-harness-wiring"));
         Files.writeString(ws.resolve("go.mod"), "module example.com/svc\n\ngo 1.22\n", StandardCharsets.UTF_8);
@@ -512,6 +579,17 @@ class GoHelperLauncherTest {
         assertThat(wiringViolations).hasSize(2);
         assertThat(wiringViolations).allMatch(v -> v.file().equals("internal/adapter/thick.go"));
         assertThat(wiringViolations.stream().map(ViolationItem::ruleId))
+                .containsExactlyInAnyOrder("VC-WIRE-01", "VC-WIRE-02");
+
+        PassportSpec dirSpec = new PassportSpec(
+                spec.capsule(), "internal/billing", spec.entryMethod(), spec.intent(),
+                spec.signature(), spec.effects(), spec.rules(), spec.examples());
+        List<ViolationItem> dirWiringViolations = launcher.checkWiringThinness(
+                ws,
+                List.of(capsuleFile, unrelatedOtherPkg, thinAdapter, thickAdapter, adapterTest),
+                dirSpec
+        );
+        assertThat(dirWiringViolations.stream().map(ViolationItem::ruleId))
                 .containsExactlyInAnyOrder("VC-WIRE-01", "VC-WIRE-02");
     }
 
