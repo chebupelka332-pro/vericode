@@ -53,7 +53,7 @@ def _go_branching_re():
 
 def _strip_go_comments_and_strings(text):
     return _re().sub(
-        r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|`[^`]*`',
+        r'''//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`[^`]*`''',
         " ",
         text,
         flags=_re().DOTALL,

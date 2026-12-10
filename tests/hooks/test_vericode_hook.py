@@ -1007,6 +1007,9 @@ if (!rejected) process.exit(1);
             "for _, v := range items {\n\t_ = v\n}",
             "switch mode {\n}",
             "select {\n}",
+            "r := '\"'; if x {}; y := \"z\"",
+            "r := '`'; if x {}; y := `z`",
+            'q := "a\\"b"; if x {}',
         ):
             self.assertEqual(attempt(blocked), "deny", blocked)
 
@@ -1016,6 +1019,10 @@ if (!rejected) process.exit(1);
             "raw := `if switch for select`",
             "/* if for */ x := 1",
             "notify := 1\nformat := 2",
+            'q := "a\\"b if c"',
+            'q := "path\\\\" + x',
+            "raw := `line one\nif x\nfor y\n`",
+            "r := '\"'\nz := 1",
         ):
             self.assertEqual(attempt(allowed), "allow", allowed)
 
