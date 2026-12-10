@@ -813,4 +813,37 @@ class JavaLanguageDriverTest {
         Files.writeString(helperFile, "package com.acme; class Helper {}\n");
         assertThat(driver.supportsWorkspace(flatJavaDir)).isTrue();
     }
+
+    @Test
+    void workspacePriorityRanksBuildMarkersAboveFallbacksAndRejectsGoUmbrellas() throws IOException {
+        Path mavenDir = Files.createDirectories(root.resolve("maven-svc"));
+        Files.writeString(mavenDir.resolve("pom.xml"), "<project/>\n");
+        assertThat(driver.workspacePriority(mavenDir)).isEqualTo(100);
+
+        Path gradleDir = Files.createDirectories(root.resolve("gradle-svc"));
+        Files.writeString(gradleDir.resolve("build.gradle"), "plugins { id 'java' }\n");
+        assertThat(driver.workspacePriority(gradleDir)).isEqualTo(100);
+
+        Path srcMainDir = Files.createDirectories(root.resolve("src-main-svc"));
+        Files.createDirectories(srcMainDir.resolve("src/main/java"));
+        assertThat(driver.workspacePriority(srcMainDir)).isEqualTo(10);
+
+        Path flatJavaDir = Files.createDirectories(root.resolve("flat-only"));
+        Files.writeString(flatJavaDir.resolve("Scratch.java"), "class Scratch {}\n");
+        assertThat(driver.workspacePriority(flatJavaDir)).isEqualTo(10);
+
+        Path goModUmbrella = Files.createDirectories(root.resolve("go-mod-umbrella"));
+        Files.writeString(goModUmbrella.resolve("Scratch.java"), "class Scratch {}\n");
+        Path goSvc = Files.createDirectories(goModUmbrella.resolve("svc"));
+        Files.writeString(goSvc.resolve("go.mod"), "module example.com/svc\n");
+        assertThat(driver.supportsWorkspace(goModUmbrella)).isFalse();
+        assertThat(driver.workspacePriority(goModUmbrella)).isZero();
+
+        Path goWorkUmbrella = Files.createDirectories(root.resolve("go-work-umbrella"));
+        Files.writeString(goWorkUmbrella.resolve("Scratch.java"), "class Scratch {}\n");
+        Path goWorkspace = Files.createDirectories(goWorkUmbrella.resolve("ws"));
+        Files.writeString(goWorkspace.resolve("go.work"), "go 1.22\n");
+        assertThat(driver.supportsWorkspace(goWorkUmbrella)).isFalse();
+        assertThat(driver.workspacePriority(goWorkUmbrella)).isZero();
+    }
 }

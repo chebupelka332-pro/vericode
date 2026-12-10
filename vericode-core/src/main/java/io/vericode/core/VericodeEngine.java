@@ -603,7 +603,7 @@ public final class VericodeEngine {
     public TaskState requestUnlock(Path workspaceRoot, String capsuleId, String reason) {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
         Path effectiveRoot = resolveWorkspaceForCapsule(workspaceRoot, capsuleId);
-        workspaceManager.initIfMissing(effectiveRoot);
+        workspaceManager.initIfMissing(effectiveRoot, findSupportingDriver(effectiveRoot).orElse(null));
         TaskState state = workspaceManager.readState(effectiveRoot);
         String activeId = capsuleId != null && !capsuleId.isBlank() ? capsuleId : state.activeCapsuleId();
         TaskState updated = new TaskState(
