@@ -1,6 +1,6 @@
 # HANDOFF — Vericode
 
-**Снимок состояния:** 2026-12-07 | **Ветка:** `main` (`73aa51d`, синхронизирована с `origin/main`) | **Теги релизов:** `v0.1.0`, `v0.1.1`, `v0.1.2` | **Активные worktrees:** нет (`git status` чист)
+**Снимок состояния:** 2026-12-10 | **Ветка:** `main` (подготовка `v0.2.0`) | **Предыдущие теги:** `v0.1.0`, `v0.1.1`, `v0.1.2` | **Активные worktrees:** нет
 
 ---
 
@@ -16,7 +16,7 @@
 - **Кристаллизация ТЗ (Вариант 3В):** в `v0.1` — языково-независимая перекрёстная JSON-матрица двух субагентов (`vericode_diff_matrix`); в `v0.2` — расширение до двух исполняемых мини-оракулов под `jqwik` со сжатием контрпримеров.
 - **Граф навигации (Вариант 4А):** встроенный `SQLite` (`.vericode/index.db`) + инкрементальный AST-индексатор на `Spoon`.
 - **Порог мелких правок в `IDLE`:** параметризуемый в `.vericode/config.json` (`idleEditMaxLines`: `20` по умолчанию, `0` — жёсткий блок до Паспорта, `-1` — без лимита; `blockIdleBranching: true`).
-- **Универсальность «песочных часов»:** единое ядро и мульти-CLI плагин сверху (`Claude Code`, `Codex`, `OpenCode`, `Antigravity`), сменный `LanguageDriver` SPI снизу (сейчас реализован **только Java 17–25**; Kotlin/TS/Go/Rust/Python — в `v0.3+`).
+- **Универсальность «песочных часов»:** единое ядро и мульти-CLI плагин сверху (`Claude Code`, `Codex`, `OpenCode`, `Antigravity`), сменный `LanguageDriver` SPI снизу (реализованы **Java 17–25** и **Go 1.20–1.26+**; Kotlin/TS/Rust/Python — в `v0.3+`).
 - **Репозиторий:** один публичный монорепозиторий `chebupelka332-pro/vericode` с корневыми манифестами плагина и GitHub Releases; исходные исследовательские PDF и `my-view.md` оставлены локально в `.gitignore`.
 
 ---
@@ -29,13 +29,14 @@
 | `vericode-spi` (модели, YAML IO, `LanguageDriver`, `@ChecksRule`) | готов | `vericode-spi/src/main/java/io/vericode/spi/` |
 | `vericode-core` (SQLite-граф, Zero-Trust Vault, MatrixDiffer, Evidence Card, `VericodeEngine`) | готов | `vericode-core/src/main/java/io/vericode/core/` |
 | `vericode-driver-java` (Classpath, Spoon Indexer & Purity Guard, Shadow Compiler, Stub Gate, `jqwik`, `PITest`, `FastHostTestRunner`, `JUnit5ExampleExporter`) | готов | `vericode-driver-java/src/main/java/io/vericode/java/` |
-| `vericode-cli` (Stdio MCP-сервер 7 тулов, Picocli CLI, `HostSetupInstaller`, E2E-тест `EndToEndWorkflowIT`) | готов | `vericode-cli/src/main/java/io/vericode/cli/`, `vericode-cli/build/libs/vericode-all.jar` (35 MB) |
+| `vericode-driver-go` (`GoToolchainEnv`, `GoHelperLauncher`, встроенный `go-helper` на stdlib, `GoOverlayTestRunner`, `VcCheck`/`vcForAll`, `GoMutationRunner`, `GoExampleExporter`, `GoLanguageDriver`) | готов | `vericode-driver-go/src/main/java/io/vericode/go/`, `vericode-driver-go/src/main/resources/go-helper/` |
+| `vericode-cli` (Stdio MCP-сервер 7 тулов, Picocli CLI, `HostSetupInstaller`, E2E-тесты `EndToEndWorkflowIT` и `GoEndToEndWorkflowIT`) | готов | `vericode-cli/src/main/java/io/vericode/cli/`, `vericode-cli/build/libs/vericode-all.jar` |
 | Мульти-CLI плагин и `<10ms` хук (`Claude Code`, `Codex`, `OpenCode`, `Antigravity`) | готов | `bin/vericode`, `bin/vericode-hook`, `plugin.json`, `hooks.json`, `mcp_config.json`, `.mcp.json`, `.claude-plugin/`, `hooks/`, `index.js`, `codex/`, `skills/`, `AGENTS.md` |
-| Тесты | готовы | 72+ Java-теста (вкл. `EndToEndWorkflowIT` поверх реального `bin/vericode mcp` + `vericode-all.jar`) и 20/20 Python-тестов `tests/hooks/test_vericode_hook.py` |
-| GitHub репозиторий, CI и релизы `v0.1.0`..`v0.1.2` | готов | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `README.md`, `CONTRIBUTING.md`, `LICENSE` |
-| Локальная установка в Antigravity CLI | готов | Установлено в `~/.gemini/config/plugins/vericode` (`agy plugin list` -> `vericode (enabled, 0.1.0)`), обновлено на `v0.1.2` |
+| Тесты | готовы | Java + Go driver (`MultiLanguageCoreTest`, `GoHelperLauncherTest`, `GoLanguageDriverTest`) + E2E (`EndToEndWorkflowIT`, `GoEndToEndWorkflowIT`) + Python `tests/hooks/test_vericode_hook.py` |
+| GitHub репозиторий, CI и релизы (`v0.2.0` синхронизация версий и `setup-go@v5`) | готов | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `README.md`, `CONTRIBUTING.md`, `LICENSE` |
+| Локальная установка в Antigravity CLI | готов | Установлено в `~/.gemini/config/plugins/vericode` (обновить `./bin/vericode setup --host agy` после релиза `v0.2.0`) |
 | Мультирепо / `$HOME` / `SPEC_DRAFT` хотфикс (`v0.1.1`–`v0.1.2`) | готов | Исправлено после первой боевой обкатки на `/home/chebupelka/Source/shift-app` (`shift-profile/service`) |
-| `v0.2.0`: языковой драйвер для **Go** (`vericode-driver-go`) | план готов | Утверждён дизайн `docs/specs/2026-12-10-vericode-go-driver-design.md`, составлен план реализации из 5 задач `docs/plans/2026-12-10-vericode-go-driver-plan.md`; ждёт выбора режима запуска |
+| `v0.2.0`: языковой драйвер для **Go** (`vericode-driver-go`) | готов | Реализованы Задачи 1–5 по `docs/plans/2026-12-10-vericode-go-driver-plan.md`, версия поднята до `0.2.0` |
 | `v0.2` (оракулы `3А`, `SpecGuard`, 5 ловушек Spring/Hibernate, `oasdiff`) | запланирован | Отложено на очередь после Go-драйвера (или параллельно) |
 | `v0.3` (драйвер Kotlin/TypeScript, рантайм-трассы `ByteBuddy`/AOP) | запланирован | Не начато |
 
@@ -72,7 +73,7 @@
 - **ОС и железо:** Linux, 15 GiB RAM (доступно обычно 3–5 GiB; параллельные тяжёлые JVM-сборки легко упираются в память — сериализовать билды).
 - **JDK:** системный `java` в `PATH` — OpenJDK 25.0.5, но проект собирается под **Java 21 LTS**: `/usr/lib/jvm/java-21-temurin-jdk` (`JAVA_HOME=/usr/lib/jvm/java-21-temurin-jdk`).
 - **Gradle:** использовать `./gradlew` (Gradle 8.14.4). Системный `/var/lib/snapd/snap/bin/gradle` в песочнице не работает; `mvn` на машине не установлен (`which: no mvn`).
-- **Python / Node:** Python `3.15.2`, Node `v22.19.0`.
+- **Python / Node / Go:** Python `3.15.2`, Node `v22.19.0`, Go `1.26.3` (`/usr/local/go/bin/go`, поддерживаются проекты Go `1.20–1.26+`).
 - **GitHub CLI:** `gh 2.104.0`, авторизован под `chebupelka332-pro` (HTTPS, scopes `repo`, `workflow`, `gist`, `read:org`). Для `gh` и `git push`/`commit` нужен выход из песочницы (`BypassSandbox: true`).
 - **Ограничения песочницы Antigravity:**
   - `.git/` монтируется **read-only** (`ro`) внутри песочницы — `git commit`, `wt`, `git push` нужно запускать с `BypassSandbox: true`;
@@ -120,7 +121,8 @@ agy plugin list
 7. **Специфика хост-CLI в хуках:**
    - в Antigravity `hooks.json` события `Stop` и `PreInvocation` должны быть плоскими массивами (не `{"hooks": [...]}`), а `PreInvocation` стреляет на каждом шаге хода с `invocationNum > 1` (в `bin/vericode-hook` стоит гард `int(inv_num) > 1` -> no-op);
    - в OpenCode v2 аргументы инструмента лежат в `output.args` (а не `input.args`), и `throw new Error(...)` обязан стоять вне `try/catch` fail-open блока (`index.js`).
-8. **Внимание к версии в `build.gradle.kts:7` и `plugin.json:3`:** в коде сейчас всё ещё прописана строка `"0.1.0"`, хотя Git-теги уже дошли до `v0.1.2`. При следующем минорном релизе (`v0.2.0`) стоит синхронизировать `version` в `build.gradle.kts`, `plugin.json`, `.claude-plugin/plugin.json`, `package.json`, `McpStdioServer.java` и `VericodeCli.java`.
+8. **Версии синхронизированы в `0.2.0`:** `build.gradle.kts`, `plugin.json`, `.claude-plugin/plugin.json`, `package.json`, `McpStdioServer.java` и `VericodeCli.java` приведены к единой версии `"0.2.0"`.
+9. **Go `-overlay` и песочный `GOCACHE`:** в песочнице `~/.cache/go-build` недоступен на запись (`package testing is not in std`), поэтому `GoToolchainEnv` автоматически перенаправляет `GOCACHE` в `.vericode/cache/go-build` (или `/tmp/vericode-gocache`), а `GoOverlayTestRunner` маскирует существующие `*_test.go` (вкл. `TestMain`) во время `SPEC_COMPILE` / `CONTRACT_PBT` / `MUTATION_GATE` и размаскировывает их в `WIRING_CHECK`.
 
 ---
 

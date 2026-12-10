@@ -3,12 +3,13 @@
 [![CI](https://github.com/chebupelka332-pro/vericode/actions/workflows/ci.yml/badge.svg)](https://github.com/chebupelka332-pro/vericode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Java 21+](https://img.shields.io/badge/Java-21%2B-orange.svg)](https://adoptium.net/)
+[![Go 1.20+](https://img.shields.io/badge/Go-1.20--1.26%2B-00ADD8.svg)](https://go.dev/)
 
 **Zero-drift intent crystallization and out-of-band verification harness for AI coding agents.**
 
-Vericode lets terminal AI agents (`Claude Code`, `OpenAI Codex CLI`, `OpenCode`, `Antigravity CLI`) build Java business logic without drowning humans in raw code diffs—and without allowing agents to silently invent edge-case behavior or weaken tests to match buggy code.
+Vericode lets terminal AI agents (`Claude Code`, `OpenAI Codex CLI`, `OpenCode`, `Antigravity CLI`) build Java and Go business logic without drowning humans in raw code diffs—and without allowing agents to silently invent edge-case behavior or weaken tests to match buggy code.
 
-> **Обзор на русском:** `Vericode` — локальный верификационно-графовый движок (AST-граф `Spoon` + `SQLite`) и мульти-клиентный плагин (`MCP` + быстрые `<10ms` хуки). Человек утверждает короткий `YAML`-паспорт и решает 2–5 спорных развилок до начала кодинга, а нейросеть реализует чистую капсулу под внеполосным контролем (`AST Purity` → `jqwik` PBT → байткодные мутации `PITest`) без физического права менять залоченный паспорт.
+> **Обзор на русском:** `Vericode` — локальный верификационно-графовый движок (AST-графы `Spoon` для Java и встроенный stdlib-хелпер `go/ast` + `go/types` для Go, с кэшем в `SQLite`) и мульти-клиентный плагин (`MCP` + быстрые `<10ms` хуки). Человек утверждает короткий `YAML`-паспорт и решает 2–5 спорных развилок до начала кодинга, а нейросеть реализует чистую капсулу под внеполосным контролем (`AST Purity` → `PBT` → `Mutation Gate`) без физического права менять залоченный паспорт.
 
 ---
 
@@ -16,20 +17,23 @@ Vericode lets terminal AI agents (`Claude Code`, `OpenAI Codex CLI`, `OpenCode`,
 
 ```mermaid
 flowchart TD
-    H["Human Intent (Prompt + 2–5 Edge-Case Forks)"] --> S["vericode_slice (SQLite + Spoon AST Graph)"]
+    H["Human Intent (Prompt + 2–5 Edge-Case Forks)"] --> S["vericode_slice (SQLite + Spoon / Go AST Graph)"]
     S --> M["vericode_diff_matrix (Dual Blind Formalization)"]
-    M --> L["vericode_lock_spec (Passport YAML + jqwik Harness + Stub Failure Gate)"]
-    L -->|SHA-256 Snapshot Vault| V["vericode_verify (Tamper Check -> AST Purity -> Shadow Compile -> jqwik -> PITest)"]
+    M --> L["vericode_lock_spec (Passport YAML + Shadow Harness + Stub Failure Gate)"]
+    L -->|SHA-256 Snapshot Vault| V["vericode_verify (Tamper Check -> AST Purity -> Shadow Compile -> PBT -> Mutation Gate)"]
     V -->|WIRING Phase| W["vericode_wire_check (Thin Adapter Check + Fast Host Unit Tests)"]
     W --> E["Evidence Card & Certified locks.json"]
 ```
 
 ### Core Guarantees
 
-- **Zero Target-Project Intrusion:** Never modifies `pom.xml` or `build.gradle*`. Resolves project classpaths externally and executes shadow compilation (`javax.tools.JavaCompiler`), `Spoon`, `jqwik`, and `PITest` out-of-band in `.vericode/cache/`.
-- **Out-of-Band Tamper Protection:** Locked specs (`.vericode/specs/<Id>.yaml`), shadow harnesses (`.vericode/harnesses/<Id>Check.java`), `@EffectPort` signatures, and existing package tests are snapshotted to an external XDG Vault (`~/.local/share/vericode/vault/<project-hash>/`). Direct edits are blocked by `bin/vericode-hook` (`<10ms`) and auto-reverted by `TAMPER_CHECK`.
-- **Anti-Vacuity Stub Failure Gate:** `vericode_lock_spec` synthesizes both a throwing stub and a trivial default-return stub for `targetClass` and rejects any harness that still passes.
-- **Strict Stdio Purity:** `vericode mcp` isolates `System.out` exclusively for JSON-RPC 2.0 frames while routing third-party engine output to `System.err`.
+- **Zero Target-Project Intrusion:**
+  - **Java:** Never modifies `pom.xml` or `build.gradle*`. Resolves project classpaths externally and executes shadow compilation (`javax.tools.JavaCompiler`), `Spoon`, `jqwik`, and `PITest` out-of-band in `.vericode/cache/`.
+  - **Go (`1.20–1.26+`):** Never modifies `go.mod` or `go.sum`, never runs `go get`, and leaves zero temporary `*_test.go` files inside target packages. Uses `go test -c -overlay` with a virtualized runtime (`VcCheck`/`vcForAll`), masking existing `*_test.go` during capsule gates and unmasking them for `go test -short` in `WIRING`.
+- **Out-of-Band Tamper Protection:** Locked specs (`.vericode/specs/<Id>.yaml`), shadow harnesses (`.vericode/harnesses/<Id>Check.java` or `<Id>_check_test.go`), port interfaces, and existing package tests are snapshotted to an external XDG Vault (`~/.local/share/vericode/vault/<project-hash>/`). Direct edits are blocked by `bin/vericode-hook` (`<10ms`) and auto-reverted by `TAMPER_CHECK`.
+- **Anti-Vacuity Stub Failure Gate:** `vericode_lock_spec` synthesizes throwing/panic and degenerate zero-return stubs for `targetClass` and rejects any harness that still passes.
+- **Multi-Repo & `go.work` Support:** From an umbrella folder or `go.work` root, `vericode_status` lists child projects in `discoveredWorkspaces` so calls can target a specific `workspaceRoot`.
+- **Strict Stdio Purity:** `vericode mcp` isolates `System.out` exclusively for JSON-RPC 2.0 frames while routing third-party engine and Go subprocess output to `System.err`.
 
 ---
 
@@ -38,6 +42,7 @@ flowchart TD
 ### Requirements
 
 - **JDK 21+** (to run the `vericode` engine; supports target projects on **Java 17–25**)
+- **Go 1.20–1.26+** (required when verifying Go modules)
 - **Python 3.10+** (for the `<10ms` zero-dependency `bin/vericode-hook`)
 
 ### 1. Install from Release Bundle (or Source)
@@ -112,18 +117,50 @@ examples:
 
 ---
 
+## Go Capsule & Harness Conventions (`v0.2.0`)
+
+For Go modules (`go.mod`), passports address a relative `.go` file and exported package function:
+
+```yaml
+capsule: RefundOrder
+targetClass: internal/billing/refund_capsule.go
+entryMethod: ExecuteRefund
+intent: "Refund order up to cash paid amount without exceeding cash payment"
+
+signature:
+  input: RefundCommand
+  output: RefundReceipt
+  errors: error
+
+effects:
+  - port: OrderPort
+    methods: [FindCashPaid, RecordRefund]
+
+rules:
+  - id: R1
+    text: "Cash refund must not exceed cashPaid"
+```
+
+- **Shadow Harness (`.vericode/harnesses/<Id>_check_test.go`):** Written in the same `package` as `targetClass`, linking every rule `R1..Rn` via `//vericode:rule R1` and/or `vcForAll(t, "R1", func(c *VcCheck, in InputStruct) { c.Assert(...) })`. Run via `go test -overlay` with automatic counterexample shrinking and AST switch-mutation testing (`MUTATION_GATE`).
+- **Pure Go Capsule Rules (`VC-PURE-01..05` & `VC-ANTI-01`):**
+  - Package function `func ...(cmd Input, port Port) (Output, error)` or value-receiver method on value structs (no pointer receivers/parameters on `entryMethod`, no mutable package `var` except `var ErrX = errors.New(...)`).
+  - `nil` allowed only for `error` returns, `err != nil` checks, and error-branch zero slices.
+  - No `time.Now`, `math/rand`, `crypto/rand`, `os`/`io`/`net`/`database/sql`, `reflect`, `unsafe`, `sync`, goroutines/channels, ORM/web framework imports, or `//nolint` / `t.Skip()`.
+
+---
+
 ## PureCore AST Rules
 
-During `LOCKED_IMPL`, `SpoonPurityGuard` inspects `targetClass` before compilation and rejects any violation:
+During `LOCKED_IMPL`, `SpoonPurityGuard` (Java) or `vericode-go-helper check-purity` (Go) inspects `targetClass` before compilation and rejects any violation:
 
 | Rule ID | Forbidden Construct | Purpose |
 | :--- | :--- | :--- |
-| `VC-PURE-01` | Non-`final` fields, mutable static state, mutating setters/collection mutations on fields | Prevents aliasing and hidden mutable state |
-| `VC-PURE-02` | `null` literals in capsule logic (optional boundary `Optional.ofNullable` controlled by `allowBoundaryNullable`) | Eliminates capsule-originated `NullPointerException` |
-| `VC-PURE-03` | Non-deterministic calls & hidden I/O (`System.currentTimeMillis/nanoTime`, `*.now()`, `UUID.randomUUID`, `Random`, `java.io.*`, `java.nio.file.*`, `java.net.*`, `java.sql.*`, `Thread`) | Guarantees deterministic execution across every PBT seed |
-| `VC-PURE-04` | Framework/ORM imports inside capsules (`org.springframework.*`, `jakarta.persistence.*`, `org.hibernate.*`, `lombok.*`) | Keeps domain logic DI-independent and fast to test |
-| `VC-PURE-05` | Calling any `@EffectPort` or external dependency method not listed in `effects:` | Mechanical effect capability boundary |
-| `VC-ANTI-01` | `@SuppressWarnings`, `@Disabled`, empty `catch` blocks, `System.exit`, reflection (`java.lang.reflect.*`, `MethodHandles`) | Closes verification bypasses |
+| `VC-PURE-01` | Non-`final` fields / mutable static state (Java); mutable package `var`, pointer receivers/params (Go) | Prevents aliasing and hidden mutable state |
+| `VC-PURE-02` | `null` literals outside boundary `Optional.ofNullable` (Java) or non-`error` `nil` outside error branches (Go) | Eliminates null-dereference bugs |
+| `VC-PURE-03` | Non-deterministic calls & hidden I/O (`System.currentTimeMillis`, `time.Now`, `Random`, `java.io`/`os`/`net`/`sql`, threads/goroutines) | Guarantees deterministic execution across every PBT seed |
+| `VC-PURE-04` | Framework/ORM imports inside capsules (`springframework`, `jakarta.persistence`, `gorm.io`, `gin-gonic`, `echo`, `gofiber`) | Keeps domain logic DI-independent and fast to test |
+| `VC-PURE-05` | Calling any port/interface method not listed in `effects:` | Mechanical effect capability boundary |
+| `VC-ANTI-01` | `@SuppressWarnings`, `@Disabled`, empty `catch`, reflection, `//nolint`, `t.Skip()` | Closes verification bypasses |
 
 ---
 
@@ -132,7 +169,7 @@ During `LOCKED_IMPL`, `SpoonPurityGuard` inspects `targetClass` before compilati
 | Mode | Init Command | `.vericode/` Git Handling | Best For |
 | :--- | :--- | :--- | :--- |
 | `SOLO` (default) | `vericode init --solo` | Appends `.vericode/` to `.git/info/exclude` without touching `.gitignore` | Individual developers keeping corporate repos untouched |
-| `TEAM` | `vericode init --team` | Commits `config.json`, `locks.json`, `specs/*.yaml`, `harnesses/*Check.java`; ignores `index.db`, `cache/`, `state.json` | Teams running `vericode verify --all` deterministically in CI |
+| `TEAM` | `vericode init --team` | Commits `config.json`, `locks.json`, `specs/*.yaml`, `harnesses/*Check.java` / `*_check_test.go`; ignores `index.db`, `cache/`, `state.json` | Teams running `vericode verify --all` deterministically in CI |
 
 ---
 
@@ -157,10 +194,10 @@ During `LOCKED_IMPL`, `SpoonPurityGuard` inspects `targetClass` before compilati
 ### MCP Tools
 
 - `vericode_status` — Project mode, active task phase, indexed node counts, certified capsule count.
-- `vericode_slice` — Incremental Spoon + SQLite AST graph update and recursive context slice.
+- `vericode_slice` — Incremental AST graph update (`Spoon` / Go stdlib) and recursive context slice.
 - `vericode_diff_matrix` — Deterministic comparison and clustering of conflicting formalizer answers.
-- `vericode_lock_spec` — Validates `YAML` + `*Check.java` rule coverage and Stub Failure Gate; locks Vault snapshot (`LOCKED_IMPL`).
-- `vericode_verify` — Executes `TAMPER_CHECK` -> `AST_PURITY` -> `SHADOW_COMPILE` -> `CONTRACT_PBT` (`jqwik`) -> `MUTATION_GATE` (`PITest`), transitioning to `WIRING` or escalating to `AWAITING_HUMAN` after `maxVerifyAttempts`.
+- `vericode_lock_spec` — Validates `YAML` + `*Check.java` / `*_check_test.go` rule coverage and Stub Failure Gate; locks Vault snapshot (`LOCKED_IMPL`).
+- `vericode_verify` — Executes `TAMPER_CHECK` -> `AST_PURITY` -> `SHADOW_COMPILE` -> `CONTRACT_PBT` (`jqwik` / `VcCheck`) -> `MUTATION_GATE` (`PITest` / Go switch-mutants), transitioning to `WIRING` or escalating to `AWAITING_HUMAN` after `maxVerifyAttempts`.
 - `vericode_wire_check` — Verifies adapter cyclomatic thinness (`<= 4`), compiles host + tests, runs fast package unit tests, updates `locks.json`, and outputs the Markdown **Evidence Card** (`CERTIFIED`).
 - `vericode_request_unlock` — Transitions state to `AWAITING_HUMAN` so the agent can explain why a spec or port change is needed.
 

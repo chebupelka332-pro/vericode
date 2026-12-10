@@ -126,7 +126,7 @@ public final class McpStdioServer {
         result.putObject("capabilities").putObject("tools");
         ObjectNode info = result.putObject("serverInfo");
         info.put("name", "vericode");
-        info.put("version", "0.1.0");
+        info.put("version", "0.2.0");
         return result;
     }
 

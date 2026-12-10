@@ -31,7 +31,7 @@ import java.util.concurrent.Callable;
 @Command(
         name = "vericode",
         mixinStandardHelpOptions = true,
-        version = "vericode 0.1.0",
+        version = "vericode 0.2.0",
         description = "Zero-drift intent crystallization and out-of-band verification harness.",
         subcommands = {
                 VericodeCli.McpCommand.class,

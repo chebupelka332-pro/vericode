@@ -5,11 +5,12 @@ Contributions are welcome! This guide covers building, testing, extending langua
 ## Prerequisites
 
 - **JDK 21+** (Eclipse Temurin 21 recommended)
+- **Go 1.20–1.26+** (`1.24+` recommended; zero third-party Go modules required)
 - **Python 3.10+** (for `bin/vericode-hook` and `tests/hooks`)
 
 ## Build & Test
 
-Run the full Java test suite, assemble the fat JAR (`vericode-cli/build/libs/vericode-all.jar`), and run the Python hook suite:
+Run the full Java/Go test suite, assemble the fat JAR (`vericode-cli/build/libs/vericode-all.jar`), and run the Python hook suite:
 
 ```bash
 ./gradlew --no-daemon test shadowJar
@@ -20,14 +21,17 @@ Run a focused module or test class while iterating:
 
 ```bash
 ./gradlew --no-daemon :vericode-driver-java:test --tests io.vericode.java.JavaLanguageDriverTest
+./gradlew --no-daemon :vericode-driver-go:test --tests io.vericode.go.GoLanguageDriverTest
 ./gradlew --no-daemon :vericode-cli:test --tests io.vericode.e2e.EndToEndWorkflowIT
+./gradlew --no-daemon :vericode-cli:test --tests io.vericode.e2e.GoEndToEndWorkflowIT
 ```
 
 ## Architecture Overview
 
 - `vericode-spi` — Language-agnostic SPI (`LanguageDriver`, `@ChecksRule`) and immutable models (`PassportSpec`, `GraphModels`, `ProjectState`, `VerificationModels`, `MatrixModels`).
 - `vericode-core` — SQLite semantic graph store, SHA-256 `SnapshotVault`, `MatrixDiffer`, `EvidenceCardRenderer`, and `VericodeEngine`.
-- `vericode-driver-java` — Reference `LanguageDriver` implementation (`Spoon` AST graph indexer & purity guard, `BuildClasspathResolver`, `ShadowJavaCompiler`, `StubFailureValidator`, `JqwikShadowRunner`, `PitestMutationRunner`, `FastHostTestRunner`).
+- `vericode-driver-java` — Java `LanguageDriver` (`Spoon` AST graph indexer & purity guard, `BuildClasspathResolver`, `ShadowJavaCompiler`, `StubFailureValidator`, `JqwikShadowRunner`, `PitestMutationRunner`, `FastHostTestRunner`).
+- `vericode-driver-go` — Go `LanguageDriver` (`GoToolchainEnv` with sandbox `GOCACHE` fallback, embedded zero-dependency `go-helper` using `go/ast` + `go/types`, `GoOverlayTestRunner` via `go test -c -overlay`, auto-shrinking `VcCheck`/`vcForAll` PBT runtime, `GoMutationRunner` AST switch-mutants, `GoExampleExporter`).
 - `vericode-cli` — Picocli CLI (`vericode`), `McpStdioServer` (JSON-RPC 2.0 over stdio), and `HostSetupInstaller`.
 - Root plugin bundle — `bin/vericode`, `bin/vericode-hook`, host manifests (`claude`, `codex`, `opencode`, `agy`), and `skills/`.
 

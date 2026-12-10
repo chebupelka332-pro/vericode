@@ -1,6 +1,6 @@
 {
   "name": "vericode-opencode-plugin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Vericode OpenCode v2 plugin for intent crystallization and deterministic hook enforcement",
   "type": "module",
   "main": "index.js",
