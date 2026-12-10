@@ -34,7 +34,7 @@
 | Мульти-CLI плагин и `<10ms` хук (`Claude Code`, `Codex`, `OpenCode`, `Antigravity`) | готов | `bin/vericode`, `bin/vericode-hook`, `plugin.json`, `hooks.json`, `mcp_config.json`, `.mcp.json`, `.claude-plugin/`, `hooks/`, `index.js`, `codex/`, `skills/`, `AGENTS.md` |
 | Тесты | готовы | Java + Go driver (`MultiLanguageCoreTest`, `GoHelperLauncherTest`, `GoLanguageDriverTest`) + E2E (`EndToEndWorkflowIT`, `GoEndToEndWorkflowIT`) + Python `tests/hooks/test_vericode_hook.py` |
 | GitHub репозиторий, CI и релизы (`v0.2.0` синхронизация версий и `setup-go@v5`) | готов | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `README.md`, `CONTRIBUTING.md`, `LICENSE` |
-| Локальная установка в Antigravity CLI | готов | Установлено в `~/.gemini/config/plugins/vericode` (обновить `./bin/vericode setup --host agy` после релиза `v0.2.0`) |
+| Локальная установка в Antigravity CLI | готов | Обновлено до `v0.2.0` в `~/.gemini/config/plugins/vericode` через `./bin/vericode setup --host agy` |
 | Мультирепо / `$HOME` / `SPEC_DRAFT` хотфикс (`v0.1.1`–`v0.1.2`) | готов | Исправлено после первой боевой обкатки на `/home/chebupelka/Source/shift-app` (`shift-profile/service`) |
 | `v0.2.0`: языковой драйвер для **Go** (`vericode-driver-go`) | готов | Реализованы Задачи 1–5 по `docs/plans/2026-12-10-vericode-go-driver-plan.md`, версия поднята до `0.2.0` |
 | `v0.2` (оракулы `3А`, `SpecGuard`, 5 ловушек Spring/Hibernate, `oasdiff`) | запланирован | Отложено на очередь после Go-драйвера (или параллельно) |
