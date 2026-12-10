@@ -1,0 +1,601 @@
+package {{PACKAGE_NAME}}
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/rand"
+	"os"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type VcCheck struct{}
+
+type vcTrialFailure struct {
+	msg string
+}
+
+func (c *VcCheck) Fatalf(format string, args ...any) {
+	panic(vcTrialFailure{msg: fmt.Sprintf(format, args...)})
+}
+
+func (c *VcCheck) Errorf(format string, args ...any) {
+	panic(vcTrialFailure{msg: fmt.Sprintf(format, args...)})
+}
+
+func (c *VcCheck) Fatal(args ...any) {
+	panic(vcTrialFailure{msg: fmt.Sprint(args...)})
+}
+
+func (c *VcCheck) Error(args ...any) {
+	panic(vcTrialFailure{msg: fmt.Sprint(args...)})
+}
+
+func (c *VcCheck) Fail(msg string) {
+	if msg == "" {
+		msg = "check failed"
+	}
+	panic(vcTrialFailure{msg: msg})
+}
+
+func (c *VcCheck) FailNow() {
+	panic(vcTrialFailure{msg: "check failed"})
+}
+
+func (c *VcCheck) Log(args ...any) {}
+
+func (c *VcCheck) Logf(format string, args ...any) {}
+
+func (c *VcCheck) Assert(cond bool, msgAndArgs ...any) {
+	if cond {
+		return
+	}
+	msg := "assertion failed"
+	if len(msgAndArgs) == 1 {
+		msg = fmt.Sprint(msgAndArgs[0])
+	} else if len(msgAndArgs) > 1 {
+		if format, ok := msgAndArgs[0].(string); ok {
+			msg = fmt.Sprintf(format, msgAndArgs[1:]...)
+		} else {
+			msg = fmt.Sprint(msgAndArgs...)
+		}
+	}
+	panic(vcTrialFailure{msg: msg})
+}
+
+func (c *VcCheck) Assertf(cond bool, format string, args ...any) {
+	if cond {
+		return
+	}
+	panic(vcTrialFailure{msg: fmt.Sprintf(format, args...)})
+}
+
+func vcCheckRule(t *testing.T, ruleID string, fn func(c *VcCheck)) {
+	t.Helper()
+	failed, msg := vcRunZeroTrial(fn)
+	if failed {
+		vcEmitFailAndFatal(t, ruleID, struct{}{}, msg)
+		return
+	}
+	vcEmitDone(t, ruleID, 1)
+}
+
+func vcRunZeroTrial(fn func(c *VcCheck)) (failed bool, msg string) {
+	c := &VcCheck{}
+	defer func() {
+		if r := recover(); r != nil {
+			failed = true
+			if tf, ok := r.(vcTrialFailure); ok {
+				msg = tf.msg
+			} else {
+				msg = fmt.Sprintf("panic: %v", r)
+			}
+		}
+	}()
+	fn(c)
+	return false, ""
+}
+
+func vcForAll[T any](t *testing.T, ruleID string, fn func(c *VcCheck, in T)) {
+	t.Helper()
+	tries := vcResolveTries()
+	targetType := reflect.TypeOf((*T)(nil)).Elem()
+
+	for trial := 0; trial < tries; trial++ {
+		var sample T
+		if trial > 0 {
+			rng := rand.New(rand.NewSource(int64(trial)))
+			sample = vcGenValue(targetType, rng, trial, 0).Interface().(T)
+		}
+		if failed, msg := vcRunTrial(fn, sample); failed {
+			shrunk, shrunkMsg := vcShrinkInput(sample, msg, fn)
+			vcEmitFailAndFatal(t, ruleID, shrunk, shrunkMsg)
+			return
+		}
+	}
+	vcEmitDone(t, ruleID, tries)
+}
+
+func vcResolveTries() int {
+	raw := strings.TrimSpace(os.Getenv("VERICODE_PBT_TRIES"))
+	if raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 250
+}
+
+func vcEmitDone(t *testing.T, ruleID string, tries int) {
+	payload := struct {
+		RuleID   string `json:"ruleId"`
+		Tries    int    `json:"tries"`
+		TestName string `json:"testName"`
+	}{
+		RuleID:   ruleID,
+		Tries:    tries,
+		TestName: t.Name(),
+	}
+	if b, err := json.Marshal(payload); err == nil {
+		fmt.Printf("VERICODE_PBT_DONE:%s\n", string(b))
+	}
+}
+
+func vcEmitFailAndFatal(t *testing.T, ruleID string, counterexample any, msg string) {
+	t.Helper()
+	cexBytes, err := json.Marshal(counterexample)
+	if err != nil {
+		cexBytes = []byte("{}")
+	}
+	payload := struct {
+		RuleID         string `json:"ruleId"`
+		Counterexample any    `json:"counterexample"`
+		Message        string `json:"message"`
+		TestName       string `json:"testName"`
+	}{
+		RuleID:         ruleID,
+		Counterexample: counterexample,
+		Message:        msg,
+		TestName:       t.Name(),
+	}
+	if b, err := json.Marshal(payload); err == nil {
+		fmt.Printf("VERICODE_FAIL_JSON:%s\n", string(b))
+	}
+	t.Fatalf("[rule %s] %s (shrunk input: %s)", ruleID, msg, string(cexBytes))
+}
+
+func vcRunTrial[T any](fn func(c *VcCheck, in T), in T) (failed bool, msg string) {
+	c := &VcCheck{}
+	defer func() {
+		if r := recover(); r != nil {
+			failed = true
+			if tf, ok := r.(vcTrialFailure); ok {
+				msg = tf.msg
+			} else {
+				msg = fmt.Sprintf("panic: %v", r)
+			}
+		}
+	}()
+	fn(c, in)
+	return false, ""
+}
+
+var vcBoundaryInts = []int64{0, 1, -1, 2, -2, 100, -100}
+
+func vcGenInt(rng *rand.Rand, trial int) int64 {
+	if trial >= 1 && trial <= len(vcBoundaryInts) {
+		return vcBoundaryInts[trial-1]
+	}
+	pick := rng.Intn(10)
+	switch {
+	case pick < 2:
+		return vcBoundaryInts[rng.Intn(len(vcBoundaryInts))]
+	case pick < 5:
+		return int64(rng.Intn(41) - 20)
+	case pick < 8:
+		return int64(rng.Intn(2001) - 1000)
+	default:
+		return int64(rng.Intn(40001) - 20000)
+	}
+}
+
+func vcGenValue(t reflect.Type, rng *rand.Rand, trial int, depth int) reflect.Value {
+	if t == nil {
+		return reflect.Value{}
+	}
+	if depth > 4 {
+		return reflect.Zero(t)
+	}
+
+	switch t.Kind() {
+	case reflect.Bool:
+		v := reflect.New(t).Elem()
+		if trial == 1 {
+			v.SetBool(true)
+		} else {
+			v.SetBool(rng.Intn(2) == 1)
+		}
+		return v
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v := reflect.New(t).Elem()
+		n := vcGenInt(rng, trial)
+		bits := t.Bits()
+		if bits < 64 {
+			minVal := -(int64(1) << (bits - 1))
+			maxVal := (int64(1) << (bits - 1)) - 1
+			if n < minVal {
+				n = minVal
+			} else if n > maxVal {
+				n = maxVal
+			}
+		}
+		v.SetInt(n)
+		return v
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		v := reflect.New(t).Elem()
+		n := vcGenInt(rng, trial)
+		if n < 0 {
+			n = -n
+		}
+		u := uint64(n)
+		bits := t.Bits()
+		if bits < 64 {
+			maxVal := (uint64(1) << bits) - 1
+			if u > maxVal {
+				u = u % (maxVal + 1)
+			}
+		}
+		v.SetUint(u)
+		return v
+	case reflect.Float32, reflect.Float64:
+		v := reflect.New(t).Elem()
+		f := float64(vcGenInt(rng, trial))
+		if rng.Intn(3) == 0 {
+			f += math.Round(rng.Float64()*100) / 100
+		}
+		v.SetFloat(f)
+		return v
+	case reflect.String:
+		v := reflect.New(t).Elem()
+		v.SetString(vcGenString(rng, trial))
+		return v
+	case reflect.Slice:
+		n := rng.Intn(6)
+		slice := reflect.MakeSlice(t, n, n)
+		for i := 0; i < n; i++ {
+			slice.Index(i).Set(vcGenValue(t.Elem(), rng, trial, depth+1))
+		}
+		return slice
+	case reflect.Array:
+		arr := reflect.New(t).Elem()
+		for i := 0; i < t.Len(); i++ {
+			arr.Index(i).Set(vcGenValue(t.Elem(), rng, trial, depth+1))
+		}
+		return arr
+	case reflect.Map:
+		n := rng.Intn(4)
+		m := reflect.MakeMapWithSize(t, n)
+		for i := 0; i < n; i++ {
+			k := vcGenValue(t.Key(), rng, trial, depth+1)
+			val := vcGenValue(t.Elem(), rng, trial, depth+1)
+			if k.IsValid() && val.IsValid() {
+				m.SetMapIndex(k, val)
+			}
+		}
+		return m
+	case reflect.Pointer:
+		if trial > 1 && rng.Intn(5) == 0 {
+			return reflect.Zero(t)
+		}
+		ptr := reflect.New(t.Elem())
+		ptr.Elem().Set(vcGenValue(t.Elem(), rng, trial, depth+1))
+		return ptr
+	case reflect.Struct:
+		st := reflect.New(t).Elem()
+		for i := 0; i < t.NumField(); i++ {
+			sf := t.Field(i)
+			if !sf.IsExported() {
+				continue
+			}
+			fVal := st.Field(i)
+			if fVal.CanSet() {
+				fVal.Set(vcGenValue(sf.Type, rng, trial, depth+1))
+			}
+		}
+		return st
+	default:
+		return reflect.Zero(t)
+	}
+}
+
+func vcGenString(rng *rand.Rand, trial int) string {
+	if trial == 1 {
+		return "id-1"
+	}
+	if rng.Intn(8) == 0 {
+		return ""
+	}
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789-_"
+	n := 1 + rng.Intn(10)
+	var b strings.Builder
+	b.Grow(n)
+	for i := 0; i < n; i++ {
+		b.WriteByte(alphabet[rng.Intn(len(alphabet))])
+	}
+	return b.String()
+}
+
+type vcShrinkState[T any] struct {
+	fn       func(c *VcCheck, in T)
+	best     reflect.Value
+	bestMsg  string
+	rounds   int
+	evals    int
+	maxEval  int
+	maxRound int
+}
+
+func vcShrinkInput[T any](bad T, origMsg string, fn func(c *VcCheck, in T)) (T, string) {
+	st := &vcShrinkState[T]{
+		fn:       fn,
+		best:     reflect.ValueOf(bad),
+		bestMsg:  origMsg,
+		maxEval:  300,
+		maxRound: 80,
+	}
+	zero := reflect.Zero(st.best.Type())
+	if !st.best.IsZero() && st.accepts(zero) {
+		st.best = zero
+		return st.best.Interface().(T), st.bestMsg
+	}
+
+	for st.rounds < st.maxRound && st.evals < st.maxEval {
+		shrunk, ok := st.shrinkNode(st.best, func(cand reflect.Value) bool {
+			return st.accepts(cand)
+		})
+		if !ok {
+			break
+		}
+		st.best = shrunk
+		st.rounds++
+	}
+	return st.best.Interface().(T), st.bestMsg
+}
+
+func (st *vcShrinkState[T]) accepts(cand reflect.Value) bool {
+	if st.evals >= st.maxEval {
+		return false
+	}
+	st.evals++
+	failed, msg := vcRunTrial(st.fn, cand.Interface().(T))
+	if failed {
+		st.bestMsg = msg
+		return true
+	}
+	return false
+}
+
+func (st *vcShrinkState[T]) shrinkNode(v reflect.Value, test func(reflect.Value) bool) (reflect.Value, bool) {
+	if st.rounds >= st.maxRound || st.evals >= st.maxEval {
+		return v, false
+	}
+	if !v.IsZero() {
+		z := reflect.Zero(v.Type())
+		if test(z) {
+			return z, true
+		}
+	}
+
+	switch v.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		cur := v.Int()
+		if cur == 0 {
+			return v, false
+		}
+		okVal := int64(0)
+		failVal := cur
+		changed := false
+		for step := 0; step < 32 && st.evals < st.maxEval; step++ {
+			mid := okVal + (failVal-okVal)/2
+			if mid == okVal || mid == failVal {
+				break
+			}
+			cand := reflect.New(v.Type()).Elem()
+			cand.SetInt(mid)
+			if test(cand) {
+				failVal = mid
+				changed = true
+			} else {
+				okVal = mid
+			}
+		}
+		if changed {
+			out := reflect.New(v.Type()).Elem()
+			out.SetInt(failVal)
+			return out, true
+		}
+		step1 := cur - 1
+		if cur < 0 {
+			step1 = cur + 1
+		}
+		if step1 != 0 {
+			cand := reflect.New(v.Type()).Elem()
+			cand.SetInt(step1)
+			if test(cand) {
+				return cand, true
+			}
+		}
+		return v, false
+
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		cur := v.Uint()
+		if cur == 0 {
+			return v, false
+		}
+		okVal := uint64(0)
+		failVal := cur
+		changed := false
+		for step := 0; step < 32 && st.evals < st.maxEval; step++ {
+			mid := okVal + (failVal-okVal)/2
+			if mid == okVal || mid == failVal {
+				break
+			}
+			cand := reflect.New(v.Type()).Elem()
+			cand.SetUint(mid)
+			if test(cand) {
+				failVal = mid
+				changed = true
+			} else {
+				okVal = mid
+			}
+		}
+		if changed {
+			out := reflect.New(v.Type()).Elem()
+			out.SetUint(failVal)
+			return out, true
+		}
+		if cur > 1 {
+			cand := reflect.New(v.Type()).Elem()
+			cand.SetUint(cur - 1)
+			if test(cand) {
+				return cand, true
+			}
+		}
+		return v, false
+
+	case reflect.Float32, reflect.Float64:
+		cur := v.Float()
+		if cur == 0 {
+			return v, false
+		}
+		candidates := []float64{math.Trunc(cur), cur / 2}
+		for _, c := range candidates {
+			if c == cur || math.IsNaN(c) || math.IsInf(c, 0) {
+				continue
+			}
+			cand := reflect.New(v.Type()).Elem()
+			cand.SetFloat(c)
+			if test(cand) {
+				return cand, true
+			}
+		}
+		return v, false
+
+	case reflect.String:
+		s := v.String()
+		if len(s) == 0 {
+			return v, false
+		}
+		var candidates []string
+		if len(s) > 1 {
+			candidates = append(candidates, s[:len(s)/2], s[len(s)/2:], s[:len(s)-1], s[1:])
+		}
+		for _, c := range candidates {
+			cand := reflect.New(v.Type()).Elem()
+			cand.SetString(c)
+			if test(cand) {
+				return cand, true
+			}
+		}
+		return v, false
+
+	case reflect.Slice:
+		n := v.Len()
+		if n == 0 {
+			return v, false
+		}
+		if n > 1 {
+			halves := []reflect.Value{v.Slice(0, n/2), v.Slice(n/2, n)}
+			for _, h := range halves {
+				cp := vcCloneSlice(v.Type(), h)
+				if test(cp) {
+					return cp, true
+				}
+			}
+		}
+		for i := n - 1; i >= 0; i-- {
+			without := reflect.MakeSlice(v.Type(), 0, n-1)
+			for j := 0; j < n; j++ {
+				if j != i {
+					without = reflect.Append(without, v.Index(j))
+				}
+			}
+			if test(without) {
+				return without, true
+			}
+		}
+		for i := 0; i < n; i++ {
+			idx := i
+			shrunkElem, ok := st.shrinkNode(v.Index(idx), func(elemCand reflect.Value) bool {
+				cp := vcCloneSlice(v.Type(), v)
+				cp.Index(idx).Set(elemCand)
+				return test(cp)
+			})
+			if ok {
+				cp := vcCloneSlice(v.Type(), v)
+				cp.Index(idx).Set(shrunkElem)
+				return cp, true
+			}
+		}
+		return v, false
+
+	case reflect.Pointer:
+		if v.IsNil() {
+			return v, false
+		}
+		shrunkElem, ok := st.shrinkNode(v.Elem(), func(elemCand reflect.Value) bool {
+			ptr := reflect.New(v.Type().Elem())
+			ptr.Elem().Set(elemCand)
+			return test(ptr)
+		})
+		if ok {
+			ptr := reflect.New(v.Type().Elem())
+			ptr.Elem().Set(shrunkElem)
+			return ptr, true
+		}
+		return v, false
+
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			sf := v.Type().Field(i)
+			if !sf.IsExported() {
+				continue
+			}
+			idx := i
+			origField := v.Field(idx)
+			if origField.IsZero() {
+				continue
+			}
+			shrunkField, ok := st.shrinkNode(origField, func(fieldCand reflect.Value) bool {
+				cp := vcCloneStruct(v)
+				cp.Field(idx).Set(fieldCand)
+				return test(cp)
+			})
+			if ok {
+				cp := vcCloneStruct(v)
+				cp.Field(idx).Set(shrunkField)
+				return cp, true
+			}
+		}
+		return v, false
+
+	default:
+		return v, false
+	}
+}
+
+func vcCloneSlice(t reflect.Type, src reflect.Value) reflect.Value {
+	n := src.Len()
+	dst := reflect.MakeSlice(t, n, n)
+	reflect.Copy(dst, src)
+	return dst
+}
+
+func vcCloneStruct(src reflect.Value) reflect.Value {
+	dst := reflect.New(src.Type()).Elem()
+	dst.Set(src)
+	return dst
+}
