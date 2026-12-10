@@ -365,7 +365,7 @@ public final class SqliteGraphStore implements AutoCloseable {
                 for (Path specFile : specFiles) {
                     PassportSpec spec = PassportYamlIO.read(specFile);
                     String specRelPath = toRelativePath(workspaceRoot, specFile);
-                    String capsuleNodeId = findNodeIdByTypeName(spec.targetClass());
+                    String capsuleNodeId = findNodeIdByTypeName(spec.targetClass(), spec.entryMethod());
                     if (capsuleNodeId != null) {
                         upgradeNodeKind(capsuleNodeId, NodeKind.CAPSULE);
                     }
@@ -404,7 +404,33 @@ public final class SqliteGraphStore implements AutoCloseable {
         }
     }
 
+    private String findNodeIdByFilePath(String filePath, String entryMethod) throws SQLException {
+        if (entryMethod != null && !entryMethod.isBlank()) {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "SELECT id FROM nodes WHERE file_path = ? AND name = ? LIMIT 1")) {
+                ps.setString(1, filePath);
+                ps.setString(2, entryMethod);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        return rs.getString(1);
+                    }
+                }
+            }
+        }
+        try (PreparedStatement ps = connection.prepareStatement(
+                "SELECT id FROM nodes WHERE file_path = ? LIMIT 1")) {
+            ps.setString(1, filePath);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        }
+    }
+
     private String findNodeIdByTypeName(String typeFqn) throws SQLException {
+        return findNodeIdByTypeName(typeFqn, null);
+    }
+
+    private String findNodeIdByTypeName(String typeFqn, String entryMethod) throws SQLException {
         if (typeFqn == null || typeFqn.isBlank()) {
             return null;
         }
@@ -414,6 +440,12 @@ public final class SqliteGraphStore implements AutoCloseable {
                 if (rs.next()) {
                     return rs.getString(1);
                 }
+            }
+        }
+        if (typeFqn.contains("/") || typeFqn.endsWith(".go")) {
+            String byFile = findNodeIdByFilePath(typeFqn, entryMethod);
+            if (byFile != null) {
+                return byFile;
             }
         }
         int lastDot = typeFqn.lastIndexOf('.');

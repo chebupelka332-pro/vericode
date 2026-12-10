@@ -64,7 +64,7 @@ public final class VericodeEngine {
             ".git", ".vericode", ".agents", "build", "target", "node_modules",
             ".gradle", ".idea", ".cache", ".local", ".nvm", ".cargo", ".npm", ".m2", "Apps",
             "Desktop", "Downloads", "Documents", "Pictures", "Videos", "Music",
-            "Public", "Templates", "snap", "go", "Library", "Applications"
+            "Public", "Templates", "snap", "Library", "Applications"
     );
 
     private final List<LanguageDriver> drivers;
@@ -86,7 +86,7 @@ public final class VericodeEngine {
     }
 
     public VericodeConfig initWorkspace(Path workspaceRoot, ProjectMode mode) {
-        return workspaceManager.initWorkspace(workspaceRoot, mode);
+        return workspaceManager.initWorkspace(workspaceRoot, mode, findSupportingDriver(workspaceRoot).orElse(null));
     }
 
     public EngineStatus status(Path workspaceRoot) {
@@ -171,7 +171,7 @@ public final class VericodeEngine {
                     List.of(),
                     List.of(),
                     "No supported workspace found under " + workspaceRoot
-                            + ". Pass workspaceRoot pointing directly to a Java project directory (with pom.xml, build.gradle, or src/main/java)."
+                            + ". Pass workspaceRoot pointing directly to a Java project directory (with pom.xml, build.gradle, or src/main/java) or a Go module directory (with go.mod)."
             );
         }
         if (children.size() == 1) {
@@ -194,7 +194,7 @@ public final class VericodeEngine {
         ProjectWorkspaceManager.validateCapsuleId(capsuleId);
         Path effectiveRoot = resolveWorkspaceForCapsule(workspaceRoot, capsuleId);
         LanguageDriver driver = requireDriver(effectiveRoot);
-        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot);
+        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot, driver);
         TaskState state = workspaceManager.readState(effectiveRoot);
         LocksRegistry locks = workspaceManager.readLocks(effectiveRoot);
 
@@ -249,7 +249,7 @@ public final class VericodeEngine {
                     ))
             );
         }
-        Path checkFile = workspaceManager.harnessFile(effectiveRoot, capsuleId);
+        Path checkFile = workspaceManager.harnessFile(effectiveRoot, driver, capsuleId);
         if (!Files.isRegularFile(checkFile)) {
             return new SpecValidationResult(
                     VerifyStatus.FAILED,
@@ -258,11 +258,11 @@ public final class VericodeEngine {
                     List.of(),
                     List.of(new ViolationItem(
                             "HARNESS_MISSING",
-                            "Harness Check file not found: " + ProjectWorkspaceManager.harnessRelativePath(capsuleId),
-                            ProjectWorkspaceManager.harnessRelativePath(capsuleId),
+                            "Harness Check file not found: " + driver.harnessRelativePath(capsuleId),
+                            driver.harnessRelativePath(capsuleId),
                             0,
                             Map.of(),
-                            "Create " + ProjectWorkspaceManager.harnessRelativePath(capsuleId) + " before calling lockSpec."
+                            "Create " + driver.harnessRelativePath(capsuleId) + " before calling lockSpec."
                     ))
             );
         }
@@ -274,7 +274,7 @@ public final class VericodeEngine {
         }
 
         String normTargetClassFile = normalizeOptionalPath(effectiveRoot, validation.targetClassRelativePath());
-        Set<String> protectedPaths = collectProtectedPaths(effectiveRoot, config, spec, capsuleId, validation, normTargetClassFile);
+        Set<String> protectedPaths = collectProtectedPaths(effectiveRoot, driver, config, spec, capsuleId, validation, normTargetClassFile);
 
         vault.snapshotFiles(effectiveRoot, capsuleId, protectedPaths);
 
@@ -300,7 +300,7 @@ public final class VericodeEngine {
         ProjectWorkspaceManager.validateCapsuleId(capsuleId);
         Path effectiveRoot = resolveWorkspaceForCapsule(workspaceRoot, capsuleId);
         LanguageDriver driver = requireDriver(effectiveRoot);
-        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot);
+        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot, driver);
         TaskState state = workspaceManager.readState(effectiveRoot);
         LocksRegistry locks = workspaceManager.readLocks(effectiveRoot);
 
@@ -357,7 +357,7 @@ public final class VericodeEngine {
         }
 
         PassportSpec spec = PassportYamlIO.read(workspaceManager.specFile(effectiveRoot, capsuleId));
-        Path checkFile = workspaceManager.harnessFile(effectiveRoot, capsuleId);
+        Path checkFile = workspaceManager.harnessFile(effectiveRoot, driver, capsuleId);
         VerificationConfig verifyConfig = toVerificationConfig(config);
         VerificationReport driverReport = driver.runVerification(effectiveRoot, config, spec, checkFile, verifyConfig);
 
@@ -484,7 +484,10 @@ public final class VericodeEngine {
             }
 
             Path specPath = workspaceRoot.resolve(entry.specPath());
-            Path harnessPath = workspaceRoot.resolve(entry.harnessPath());
+            String harnessRel = entry.harnessPath() != null && !entry.harnessPath().isBlank()
+                    ? entry.harnessPath()
+                    : driver.harnessRelativePath(capsuleId);
+            Path harnessPath = workspaceRoot.resolve(harnessRel);
             PassportSpec spec = PassportYamlIO.read(specPath);
             VerificationReport report = driver.runVerification(workspaceRoot, config, spec, harnessPath, verifyConfig);
             results.put(capsuleId, report);
@@ -497,7 +500,7 @@ public final class VericodeEngine {
         ProjectWorkspaceManager.validateCapsuleId(capsuleId);
         Path effectiveRoot = resolveWorkspaceForCapsule(workspaceRoot, capsuleId);
         LanguageDriver driver = requireDriver(effectiveRoot);
-        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot);
+        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot, driver);
         TaskState state = workspaceManager.readState(effectiveRoot);
         LocksRegistry locks = workspaceManager.readLocks(effectiveRoot);
 
@@ -549,7 +552,7 @@ public final class VericodeEngine {
         if (shaMap.isEmpty()) {
             Set<String> fallbackPaths = new LinkedHashSet<>(state.lockedPaths());
             fallbackPaths.add(ProjectWorkspaceManager.specRelativePath(capsuleId));
-            fallbackPaths.add(ProjectWorkspaceManager.harnessRelativePath(capsuleId));
+            fallbackPaths.add(driver.harnessRelativePath(capsuleId));
             if (state.targetClassFile() != null && !state.targetClassFile().isBlank()) {
                 fallbackPaths.add(state.targetClassFile());
             }
@@ -557,7 +560,7 @@ public final class VericodeEngine {
         }
 
         String specRel = ProjectWorkspaceManager.specRelativePath(capsuleId);
-        String harnessRel = ProjectWorkspaceManager.harnessRelativePath(capsuleId);
+        String harnessRel = driver.harnessRelativePath(capsuleId);
         LockedCapsuleEntry entry = new LockedCapsuleEntry(
                 capsuleId,
                 spec.targetClass(),
@@ -623,7 +626,7 @@ public final class VericodeEngine {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
         ProjectWorkspaceManager.validateCapsuleId(capsuleId);
         Path effectiveRoot = resolveWorkspaceForCapsule(workspaceRoot, capsuleId);
-        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot);
+        VericodeConfig config = workspaceManager.initIfMissing(effectiveRoot, findSupportingDriver(effectiveRoot).orElse(null));
         TaskState state = workspaceManager.readState(effectiveRoot);
         LocksRegistry locks = workspaceManager.readLocks(effectiveRoot);
 
@@ -701,6 +704,7 @@ public final class VericodeEngine {
 
     private Set<String> collectProtectedPaths(
             Path workspaceRoot,
+            LanguageDriver driver,
             VericodeConfig config,
             PassportSpec spec,
             String capsuleId,
@@ -709,7 +713,7 @@ public final class VericodeEngine {
     ) {
         Set<String> protectedPaths = new LinkedHashSet<>();
         protectedPaths.add(ProjectWorkspaceManager.specRelativePath(capsuleId));
-        protectedPaths.add(ProjectWorkspaceManager.harnessRelativePath(capsuleId));
+        protectedPaths.add(driver.harnessRelativePath(capsuleId));
 
         for (String path : validation.resolvedProtectedPaths()) {
             String norm = normalizeOptionalPath(workspaceRoot, path);
@@ -718,7 +722,7 @@ public final class VericodeEngine {
             }
         }
 
-        protectedPaths.addAll(discoverPackageTestFiles(workspaceRoot, config, spec));
+        protectedPaths.addAll(discoverPackageTestFiles(workspaceRoot, config, spec, normTargetClassFile));
 
         if (normTargetClassFile != null) {
             protectedPaths.remove(normTargetClassFile);
@@ -726,7 +730,11 @@ public final class VericodeEngine {
         return protectedPaths;
     }
 
-    private List<String> discoverPackageTestFiles(Path workspaceRoot, VericodeConfig config, PassportSpec spec) {
+    private List<String> discoverPackageTestFiles(
+            Path workspaceRoot, VericodeConfig config, PassportSpec spec, String targetClassRelativePath) {
+        if (targetClassRelativePath == null || !targetClassRelativePath.endsWith(".java")) {
+            return List.of();
+        }
         String testRoot = config.testSourceRoot();
         if (testRoot == null || testRoot.isBlank()) {
             return List.of();
@@ -770,7 +778,7 @@ public final class VericodeEngine {
             int depth,
             int maxTokens
     ) {
-        VericodeConfig config = workspaceManager.initIfMissing(workspaceRoot);
+        VericodeConfig config = workspaceManager.initIfMissing(workspaceRoot, driver);
         LocksRegistry locks = workspaceManager.readLocks(workspaceRoot);
         try (SqliteGraphStore store = new SqliteGraphStore(workspaceRoot)) {
             store.syncIncremental(workspaceRoot, driver, config, locks);
@@ -976,6 +984,9 @@ public final class VericodeEngine {
                 if (name.startsWith(".") || DISCOVER_SKIPPED_DIRS.contains(name)) {
                     continue;
                 }
+                if ("go".equals(name) && isUserHome(dir)) {
+                    continue;
+                }
                 subdirs.add(entry.toAbsolutePath().normalize());
             }
         } catch (IOException | SecurityException ignored) {
@@ -985,17 +996,22 @@ public final class VericodeEngine {
         return subdirs;
     }
 
+    private static boolean isUserHome(Path dir) {
+        String userHome = System.getProperty("user.home");
+        return userHome != null && !userHome.isBlank()
+                && dir.toAbsolutePath().normalize().equals(Path.of(userHome).toAbsolutePath().normalize());
+    }
+
     private static String toSlashRelative(Path root, Path child) {
         return root.relativize(child.toAbsolutePath().normalize()).toString().replace('\\', '/');
     }
 
     private Optional<LanguageDriver> findSupportingDriver(Path workspaceRoot) {
-        for (LanguageDriver driver : drivers) {
-            if (driver.supportsWorkspace(workspaceRoot)) {
-                return Optional.of(driver);
-            }
-        }
-        return Optional.empty();
+        return drivers.stream()
+                .filter(driver -> driver.supportsWorkspace(workspaceRoot))
+                .filter(driver -> driver.workspacePriority(workspaceRoot) > 0)
+                .max(Comparator.<LanguageDriver>comparingInt(driver -> driver.workspacePriority(workspaceRoot))
+                        .thenComparing(Comparator.comparing(LanguageDriver::languageId).reversed()));
     }
 
     private LanguageDriver requireDriver(Path workspaceRoot) {

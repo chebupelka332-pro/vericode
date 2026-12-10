@@ -11,6 +11,8 @@ dependencies {
     implementation(project(":vericode-core"))
     runtimeOnly(project(":vericode-driver-java"))
     testImplementation(project(":vericode-driver-java"))
+    runtimeOnly(project(":vericode-driver-go"))
+    testImplementation(project(":vericode-driver-go"))
     implementation("info.picocli:picocli:4.7.6")
 }
 

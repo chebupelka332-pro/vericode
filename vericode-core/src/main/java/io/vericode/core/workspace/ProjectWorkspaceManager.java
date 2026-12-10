@@ -1,6 +1,7 @@
 package io.vericode.core.workspace;
 
 import com.fasterxml.jackson.databind.ObjectWriter;
+import io.vericode.spi.LanguageDriver;
 import io.vericode.spi.model.PassportYamlIO;
 import io.vericode.spi.model.ProjectState.LocksRegistry;
 import io.vericode.spi.model.ProjectState.ProjectMode;
@@ -40,6 +41,10 @@ public final class ProjectWorkspaceManager {
             PassportYamlIO.jsonMapper().writerWithDefaultPrettyPrinter();
 
     public VericodeConfig initWorkspace(Path workspaceRoot, ProjectMode mode) {
+        return initWorkspace(workspaceRoot, mode, null);
+    }
+
+    public VericodeConfig initWorkspace(Path workspaceRoot, ProjectMode mode, LanguageDriver driver) {
         Objects.requireNonNull(workspaceRoot, "workspaceRoot must not be null");
         try {
             Path vericodeDir = workspaceRoot.resolve(VERICODE_DIR);
@@ -49,12 +54,12 @@ public final class ProjectWorkspaceManager {
             Files.createDirectories(vericodeDir.resolve(CACHE_DIR));
 
             Path configPath = vericodeDir.resolve(CONFIG_FILE);
-            VericodeConfig defaults = VericodeConfig.defaults();
             VericodeConfig config;
             if (Files.exists(configPath)) {
                 VericodeConfig existing = readJson(configPath, VericodeConfig.class);
                 ProjectMode effectiveMode = mode != null ? mode
                         : (existing.mode() != null ? existing.mode() : ProjectMode.SOLO);
+                VericodeConfig defaults = driver != null ? driver.defaultConfig(effectiveMode) : VericodeConfig.defaults();
                 config = new VericodeConfig(
                         effectiveMode,
                         existing.sourceRoots().isEmpty() ? defaults.sourceRoots() : existing.sourceRoots(),
@@ -71,6 +76,7 @@ public final class ProjectWorkspaceManager {
                 }
             } else {
                 ProjectMode effectiveMode = mode != null ? mode : ProjectMode.SOLO;
+                VericodeConfig defaults = driver != null ? driver.defaultConfig(effectiveMode) : VericodeConfig.defaults();
                 config = new VericodeConfig(
                         effectiveMode,
                         defaults.sourceRoots(),
@@ -108,11 +114,15 @@ public final class ProjectWorkspaceManager {
     }
 
     public VericodeConfig initIfMissing(Path workspaceRoot) {
+        return initIfMissing(workspaceRoot, null);
+    }
+
+    public VericodeConfig initIfMissing(Path workspaceRoot, LanguageDriver driver) {
         Path configPath = workspaceRoot.resolve(VERICODE_DIR).resolve(CONFIG_FILE);
         if (Files.exists(configPath)) {
             return readConfig(workspaceRoot);
         }
-        return initWorkspace(workspaceRoot, ProjectMode.SOLO);
+        return initWorkspace(workspaceRoot, ProjectMode.SOLO, driver);
     }
 
     public boolean isInitialized(Path workspaceRoot) {
@@ -177,6 +187,10 @@ public final class ProjectWorkspaceManager {
 
     public Path harnessFile(Path workspaceRoot, String capsuleId) {
         return workspaceRoot.resolve(harnessRelativePath(capsuleId));
+    }
+
+    public Path harnessFile(Path workspaceRoot, LanguageDriver driver, String capsuleId) {
+        return workspaceRoot.resolve(driver.harnessRelativePath(validateCapsuleId(capsuleId)));
     }
 
     public static String specRelativePath(String capsuleId) {

@@ -72,6 +72,20 @@ public class JavaLanguageDriver implements LanguageDriver {
     }
 
     @Override
+    public int workspacePriority(Path workspaceRoot) {
+        if (!supportsWorkspace(workspaceRoot)) {
+            return 0;
+        }
+        Path root = workspaceRoot.toAbsolutePath().normalize();
+        for (String marker : PROJECT_MARKER_FILES) {
+            if (Files.isRegularFile(root.resolve(marker))) {
+                return 100;
+            }
+        }
+        return 10;
+    }
+
+    @Override
     public boolean supportsWorkspace(Path workspaceRoot) {
         if (workspaceRoot == null || !Files.isDirectory(workspaceRoot)) {
             return false;
@@ -423,6 +437,6 @@ public class JavaLanguageDriver implements LanguageDriver {
                 return true;
             }
         }
-        return false;
+        return Files.isRegularFile(dir.resolve("go.mod")) || Files.isRegularFile(dir.resolve("go.work"));
     }
 }
