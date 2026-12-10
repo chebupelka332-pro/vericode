@@ -123,11 +123,15 @@ public final class GoToolchainEnv {
         pb.redirectErrorStream(true);
         try {
             Process proc = pb.start();
-            String output = readAllUtf8(proc.getInputStream()).trim();
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            Thread drainer = Thread.ofVirtual().start(() -> drainQuietly(proc.getInputStream(), outBuf));
             if (!proc.waitFor(15, TimeUnit.SECONDS)) {
                 proc.destroyForcibly();
+                drainer.join(2000);
                 throw new IllegalStateException("Timed out running 'go version'");
             }
+            drainer.join();
+            String output = outBuf.toString(StandardCharsets.UTF_8).trim();
             if (proc.exitValue() != 0) {
                 throw new IllegalStateException("'go version' exited with " + proc.exitValue() + ": " + output);
             }
@@ -211,14 +215,18 @@ public final class GoToolchainEnv {
         pb.redirectErrorStream(true);
         try {
             Process proc = pb.start();
-            String output = readAllUtf8(proc.getInputStream());
+            ByteArrayOutputStream outBuf = new ByteArrayOutputStream();
+            Thread drainer = Thread.ofVirtual().start(() -> drainQuietly(proc.getInputStream(), outBuf));
             if (!proc.waitFor(10, TimeUnit.SECONDS)) {
                 proc.destroyForcibly();
+                drainer.join(2000);
                 return Map.of();
             }
+            drainer.join();
             if (proc.exitValue() != 0) {
                 return Map.of();
             }
+            String output = outBuf.toString(StandardCharsets.UTF_8);
             String[] lines = output.split("\\R");
             Map<String, String> result = new LinkedHashMap<>();
             if (lines.length >= 1 && !lines[0].isBlank()) {
@@ -239,9 +247,10 @@ public final class GoToolchainEnv {
         }
     }
 
-    private static String readAllUtf8(InputStream in) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        in.transferTo(out);
-        return out.toString(StandardCharsets.UTF_8);
+    private static void drainQuietly(InputStream in, ByteArrayOutputStream out) {
+        try {
+            in.transferTo(out);
+        } catch (IOException ignored) {
+        }
     }
 }

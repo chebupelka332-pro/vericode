@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"go/ast"
+	"go/constant"
 	"go/format"
 	"go/parser"
 	"go/printer"
@@ -144,7 +145,7 @@ func (m *mutantRewriter) rewriteStmt(stmt ast.Stmt, ft *ast.FuncType) ast.Stmt {
 		if len(s.Results) > 0 && !singleForward && isErrorReturnFuncType(ft) && !origLastIsNil {
 			lastIdx := len(s.Results) - 1
 			id := m.nextMutant(s.Pos(), "ERROR_RETURN", "Suppress error return -> nil", true)
-			s.Results[lastIdx] = wrapMutantClosure("error", id, ast.NewIdent("nil"), s.Results[lastIdx])
+			s.Results[lastIdx] = wrapErrorReturnClosure(id, s.Results[lastIdx])
 		}
 	case *ast.IfStmt:
 		if s.Init != nil {
@@ -234,7 +235,7 @@ func (m *mutantRewriter) rewriteExpr(expr ast.Expr, ft *ast.FuncType, allowBoolL
 			}
 			retType := m.boolReturnTypeName(e)
 			id := m.nextMutant(e.Pos(), "BOOL_LITERAL", e.Name+" -> "+flipped, false)
-			return wrapMutantClosure(retType, id, ast.NewIdent(flipped), ast.NewIdent(e.Name))
+			return wrapBoolLiteralClosure(retType, id, ast.NewIdent(flipped), ast.NewIdent(e.Name))
 		}
 		return e
 	case *ast.ParenExpr:
@@ -247,11 +248,12 @@ func (m *mutantRewriter) rewriteExpr(expr ast.Expr, ft *ast.FuncType, allowBoolL
 		if e.Op == token.AND {
 			return e
 		}
+		origXConst := m.isCompileTimeConstant(e.X)
 		e.X = m.rewriteExpr(e.X, ft, allowBoolLit)
 		if e.Op == token.NOT {
 			retType := m.boolReturnTypeName(e)
 			id := m.nextMutant(e.Pos(), "LOGICAL_NOT", "!x -> x", false)
-			return wrapMutantClosure(retType, id, e.X, &ast.UnaryExpr{Op: token.NOT, X: e.X})
+			return wrapUnaryNotClosure(retType, id, e.X, origXConst)
 		}
 		return e
 	case *ast.BinaryExpr:
@@ -259,23 +261,32 @@ func (m *mutantRewriter) rewriteExpr(expr ast.Expr, ft *ast.FuncType, allowBoolL
 			return e
 		}
 		origPos := e.Pos()
+		origXConstOrNil := m.isConstantOrNilExpr(e.X)
+		origYConstOrNil := m.isConstantOrNilExpr(e.Y)
+		origYZero := m.isConstantZero(e.Y)
+
 		e.X = m.rewriteExpr(e.X, ft, allowBoolLit)
 		e.Y = m.rewriteExpr(e.Y, ft, allowBoolLit)
 
-		if flippedOp, kind, ok := flipRelationalOrLogical(e.Op); ok {
+		if e.Op == token.LAND || e.Op == token.LOR {
+			flippedOp := token.LOR
+			if e.Op == token.LOR {
+				flippedOp = token.LAND
+			}
+			retType := m.boolReturnTypeName(e)
+			id := m.nextMutant(origPos, "LOGICAL", e.Op.String()+" -> "+flippedOp.String(), false)
+			return wrapLogicalClosure(retType, id, e.Op, flippedOp, e.X, e.Y, origXConstOrNil, origYConstOrNil)
+		}
+		if flippedOp, kind, ok := flipRelationalOp(e.Op); ok {
 			retType := m.boolReturnTypeName(e)
 			id := m.nextMutant(origPos, kind, e.Op.String()+" -> "+flippedOp.String(), false)
-			mutExpr := &ast.BinaryExpr{X: e.X, Op: flippedOp, Y: e.Y}
-			origExpr := &ast.BinaryExpr{X: e.X, Op: e.Op, Y: e.Y}
-			return wrapMutantClosure(retType, id, mutExpr, origExpr)
+			return wrapBinaryClosure(retType, id, e.Op, flippedOp, e.X, e.Y, origXConstOrNil, origYConstOrNil)
 		}
-		if flippedOp, ok := m.flipArithmeticOp(e); ok {
+		if flippedOp, ok := m.flipArithmeticOp(e, origYZero); ok {
 			retType, typeOk := m.concreteNumericTypeName(e)
 			if typeOk {
 				id := m.nextMutant(origPos, "ARITHMETIC", e.Op.String()+" -> "+flippedOp.String(), false)
-				mutExpr := &ast.BinaryExpr{X: e.X, Op: flippedOp, Y: e.Y}
-				origExpr := &ast.BinaryExpr{X: e.X, Op: e.Op, Y: e.Y}
-				return wrapMutantClosure(retType, id, mutExpr, origExpr)
+				return wrapBinaryClosure(retType, id, e.Op, flippedOp, e.X, e.Y, origXConstOrNil, origYConstOrNil)
 			}
 		}
 		return e
@@ -329,6 +340,27 @@ func (m *mutantRewriter) isCompileTimeConstant(expr ast.Expr) bool {
 	}
 	tv, ok := m.loaded.info.Types[expr]
 	return ok && tv.Value != nil
+}
+
+func (m *mutantRewriter) isConstantOrNilExpr(expr ast.Expr) bool {
+	if id, ok := unwrapParens(expr).(*ast.Ident); ok && id.Name == "nil" {
+		return true
+	}
+	return m.isCompileTimeConstant(expr)
+}
+
+func (m *mutantRewriter) isConstantZero(expr ast.Expr) bool {
+	if m.loaded == nil || m.loaded.info == nil {
+		return false
+	}
+	tv, ok := m.loaded.info.Types[expr]
+	if !ok || tv.Value == nil {
+		return false
+	}
+	if tv.Value.Kind() != constant.Int && tv.Value.Kind() != constant.Float {
+		return false
+	}
+	return constant.Sign(tv.Value) == 0
 }
 
 func (m *mutantRewriter) isUniverseBool(id *ast.Ident) bool {
@@ -403,7 +435,7 @@ func (m *mutantRewriter) formatType(t types.Type) (string, bool) {
 	return str, true
 }
 
-func (m *mutantRewriter) flipArithmeticOp(e *ast.BinaryExpr) (token.Token, bool) {
+func (m *mutantRewriter) flipArithmeticOp(e *ast.BinaryExpr, rhsIsZero bool) (token.Token, bool) {
 	switch e.Op {
 	case token.ADD:
 		if _, ok := m.concreteNumericTypeName(e); ok {
@@ -413,6 +445,9 @@ func (m *mutantRewriter) flipArithmeticOp(e *ast.BinaryExpr) (token.Token, bool)
 	case token.SUB:
 		return token.ADD, true
 	case token.MUL:
+		if rhsIsZero {
+			return 0, false
+		}
 		return token.QUO, true
 	case token.QUO:
 		return token.MUL, true
@@ -421,7 +456,7 @@ func (m *mutantRewriter) flipArithmeticOp(e *ast.BinaryExpr) (token.Token, bool)
 	}
 }
 
-func flipRelationalOrLogical(op token.Token) (token.Token, string, bool) {
+func flipRelationalOp(op token.Token) (token.Token, string, bool) {
 	switch op {
 	case token.GTR:
 		return token.GEQ, "RELATIONAL", true
@@ -435,47 +470,160 @@ func flipRelationalOrLogical(op token.Token) (token.Token, string, bool) {
 		return token.NEQ, "RELATIONAL", true
 	case token.NEQ:
 		return token.EQL, "RELATIONAL", true
-	case token.LAND:
-		return token.LOR, "LOGICAL", true
-	case token.LOR:
-		return token.LAND, "LOGICAL", true
 	default:
 		return 0, "", false
 	}
 }
 
-func wrapMutantClosure(returnTypeName, mutantID string, mutatedExpr, origExpr ast.Expr) ast.Expr {
-	retTypeExpr, err := parser.ParseExpr(returnTypeName)
+func parseTypeExpr(typeName string) ast.Expr {
+	retTypeExpr, err := parser.ParseExpr(typeName)
 	if err != nil {
-		retTypeExpr = ast.NewIdent(returnTypeName)
+		return ast.NewIdent(typeName)
 	}
+	return retTypeExpr
+}
+
+func makeMutantCheckIf(mutantID string, mutatedExpr ast.Expr) ast.Stmt {
+	return &ast.IfStmt{
+		Cond: &ast.BinaryExpr{
+			X:  &ast.CallExpr{Fun: ast.NewIdent("__vcMut_active")},
+			Op: token.EQL,
+			Y:  &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(mutantID)},
+		},
+		Body: &ast.BlockStmt{
+			List: []ast.Stmt{
+				&ast.ReturnStmt{Results: []ast.Expr{mutatedExpr}},
+			},
+		},
+	}
+}
+
+func wrapImmediateClosure(returnTypeName string, stmts []ast.Stmt) ast.Expr {
 	return &ast.CallExpr{
 		Fun: &ast.FuncLit{
 			Type: &ast.FuncType{
 				Params: &ast.FieldList{},
 				Results: &ast.FieldList{
-					List: []*ast.Field{{Type: retTypeExpr}},
+					List: []*ast.Field{{Type: parseTypeExpr(returnTypeName)}},
 				},
 			},
-			Body: &ast.BlockStmt{
-				List: []ast.Stmt{
-					&ast.IfStmt{
-						Cond: &ast.BinaryExpr{
-							X:  &ast.CallExpr{Fun: ast.NewIdent("__vcMut_active")},
-							Op: token.EQL,
-							Y:  &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(mutantID)},
-						},
-						Body: &ast.BlockStmt{
-							List: []ast.Stmt{
-								&ast.ReturnStmt{Results: []ast.Expr{mutatedExpr}},
-							},
-						},
-					},
-					&ast.ReturnStmt{Results: []ast.Expr{origExpr}},
-				},
-			},
+			Body: &ast.BlockStmt{List: stmts},
 		},
 	}
+}
+
+func wrapErrorReturnClosure(mutantID string, origExpr ast.Expr) ast.Expr {
+	return wrapImmediateClosure("error", []ast.Stmt{
+		makeMutantCheckIf(mutantID, ast.NewIdent("nil")),
+		&ast.ReturnStmt{Results: []ast.Expr{origExpr}},
+	})
+}
+
+func wrapBoolLiteralClosure(returnTypeName, mutantID string, mutatedExpr, origExpr ast.Expr) ast.Expr {
+	return wrapImmediateClosure(returnTypeName, []ast.Stmt{
+		makeMutantCheckIf(mutantID, mutatedExpr),
+		&ast.ReturnStmt{Results: []ast.Expr{origExpr}},
+	})
+}
+
+func wrapUnaryNotClosure(returnTypeName, mutantID string, operand ast.Expr, operandIsConst bool) ast.Expr {
+	stmts := make([]ast.Stmt, 0, 3)
+	ref := operand
+	if !operandIsConst {
+		stmts = append(stmts, &ast.AssignStmt{
+			Lhs: []ast.Expr{ast.NewIdent("__vcV")},
+			Tok: token.DEFINE,
+			Rhs: []ast.Expr{operand},
+		})
+		ref = ast.NewIdent("__vcV")
+	}
+	stmts = append(stmts,
+		makeMutantCheckIf(mutantID, ref),
+		&ast.ReturnStmt{Results: []ast.Expr{&ast.UnaryExpr{Op: token.NOT, X: ref}}},
+	)
+	return wrapImmediateClosure(returnTypeName, stmts)
+}
+
+func wrapBinaryClosure(
+	returnTypeName, mutantID string,
+	origOp, flippedOp token.Token,
+	lhs, rhs ast.Expr,
+	lhsConstOrNil, rhsConstOrNil bool,
+) ast.Expr {
+	stmts := make([]ast.Stmt, 0, 4)
+	lhsRef := lhs
+	rhsRef := rhs
+	if !lhsConstOrNil {
+		stmts = append(stmts, &ast.AssignStmt{
+			Lhs: []ast.Expr{ast.NewIdent("__vcL")},
+			Tok: token.DEFINE,
+			Rhs: []ast.Expr{lhs},
+		})
+		lhsRef = ast.NewIdent("__vcL")
+	}
+	if !rhsConstOrNil {
+		stmts = append(stmts, &ast.AssignStmt{
+			Lhs: []ast.Expr{ast.NewIdent("__vcR")},
+			Tok: token.DEFINE,
+			Rhs: []ast.Expr{rhs},
+		})
+		rhsRef = ast.NewIdent("__vcR")
+	}
+	stmts = append(stmts,
+		makeMutantCheckIf(mutantID, &ast.BinaryExpr{X: lhsRef, Op: flippedOp, Y: rhsRef}),
+		&ast.ReturnStmt{Results: []ast.Expr{&ast.BinaryExpr{X: lhsRef, Op: origOp, Y: rhsRef}}},
+	)
+	return wrapImmediateClosure(returnTypeName, stmts)
+}
+
+func wrapLogicalClosure(
+	returnTypeName, mutantID string,
+	origOp, flippedOp token.Token,
+	lhs, rhs ast.Expr,
+	lhsConstOrNil, rhsConstOrNil bool,
+) ast.Expr {
+	stmts := make([]ast.Stmt, 0, 4)
+	lhsVal := lhs
+	if returnTypeName != "bool" {
+		lhsVal = &ast.CallExpr{Fun: parseTypeExpr(returnTypeName), Args: []ast.Expr{lhs}}
+	}
+	lhsRef := lhsVal
+	if !lhsConstOrNil {
+		stmts = append(stmts, &ast.AssignStmt{
+			Lhs: []ast.Expr{ast.NewIdent("__vcL")},
+			Tok: token.DEFINE,
+			Rhs: []ast.Expr{lhsVal},
+		})
+		lhsRef = ast.NewIdent("__vcL")
+	}
+	rhsRef := rhs
+	if !rhsConstOrNil {
+		rhsRet := rhs
+		if returnTypeName != "bool" {
+			rhsRet = &ast.CallExpr{Fun: parseTypeExpr(returnTypeName), Args: []ast.Expr{rhs}}
+		}
+		stmts = append(stmts, &ast.AssignStmt{
+			Lhs: []ast.Expr{ast.NewIdent("__vcR")},
+			Tok: token.DEFINE,
+			Rhs: []ast.Expr{
+				&ast.FuncLit{
+					Type: &ast.FuncType{
+						Params:  &ast.FieldList{},
+						Results: &ast.FieldList{List: []*ast.Field{{Type: parseTypeExpr(returnTypeName)}}},
+					},
+					Body: &ast.BlockStmt{
+						List: []ast.Stmt{&ast.ReturnStmt{Results: []ast.Expr{rhsRet}}},
+					},
+				},
+			},
+		})
+		rhsRef = &ast.CallExpr{Fun: ast.NewIdent("__vcR")}
+	}
+	stmts = append(stmts,
+		makeMutantCheckIf(mutantID, &ast.BinaryExpr{X: lhsRef, Op: flippedOp, Y: rhsRef}),
+		&ast.ReturnStmt{Results: []ast.Expr{&ast.BinaryExpr{X: lhsRef, Op: origOp, Y: rhsRef}}},
+	)
+	return wrapImmediateClosure(returnTypeName, stmts)
 }
 
 func wrapIfCondCall(mutantID string, condExpr ast.Expr, namedBoolType string) ast.Expr {
@@ -494,12 +642,8 @@ func wrapIfCondCall(mutantID string, condExpr ast.Expr, namedBoolType string) as
 		},
 	})
 	if namedBoolType != "" {
-		typeExpr, err := parser.ParseExpr(namedBoolType)
-		if err != nil {
-			typeExpr = ast.NewIdent(namedBoolType)
-		}
 		call = &ast.CallExpr{
-			Fun:  typeExpr,
+			Fun:  parseTypeExpr(namedBoolType),
 			Args: []ast.Expr{call},
 		}
 	}

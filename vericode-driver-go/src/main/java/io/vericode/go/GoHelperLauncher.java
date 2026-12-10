@@ -37,12 +37,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 public final class GoHelperLauncher {
 
-    private static final List<String> HELPER_SOURCE_FILES = List.of(
+    static final List<String> HELPER_SOURCE_FILES = List.of(
             "main.go",
             "indexer.go",
             "purity.go",
@@ -59,6 +60,9 @@ public final class GoHelperLauncher {
 
     private final GoToolchainEnv toolchainEnv;
     private final Map<String, String> envView;
+    private final ConcurrentHashMap<Path, String> goVersionCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Path> compiledHelperCache = new ConcurrentHashMap<>();
+    private final Object compileLock = new Object();
 
     public GoHelperLauncher() {
         this(new GoToolchainEnv(), System.getenv());
@@ -77,19 +81,28 @@ public final class GoHelperLauncher {
         Path goBin = toolchainEnv.findGoBinary()
                 .orElseThrow(() -> new IllegalStateException(
                         "Go toolchain not found. Install Go 1.20+ or set VERICODE_GO_BIN / GOROOT / PATH."));
-        String goVersion = toolchainEnv.readGoVersion(goBin, workspaceRoot);
-        Map<String, byte[]> sources = loadEmbeddedHelperSources();
-        String hash12 = computeSourceAndVersionHash(sources, goVersion);
-        String binaryName = "vericode-go-helper-" + hash12;
-
         Path cacheBinDir = resolveWritableBinCacheDir(workspaceRoot);
-        Path targetBinary = cacheBinDir.resolve(binaryName);
-        if (Files.isRegularFile(targetBinary) && Files.isExecutable(targetBinary)) {
-            return targetBinary;
+        String cacheKey = goBin + "|" + cacheBinDir;
+        Path cached = compiledHelperCache.get(cacheKey);
+        if (cached != null && Files.isRegularFile(cached) && Files.isExecutable(cached)) {
+            return cached;
         }
 
-        compileHelperBinary(goBin, workspaceRoot, sources, cacheBinDir, targetBinary);
-        return targetBinary;
+        synchronized (compileLock) {
+            cached = compiledHelperCache.get(cacheKey);
+            if (cached != null && Files.isRegularFile(cached) && Files.isExecutable(cached)) {
+                return cached;
+            }
+            String goVersion = goVersionCache.computeIfAbsent(goBin, bin -> toolchainEnv.readGoVersion(bin, workspaceRoot));
+            Map<String, byte[]> sources = loadEmbeddedHelperSources();
+            String hash12 = computeSourceAndVersionHash(sources, goVersion);
+            Path targetBinary = cacheBinDir.resolve("vericode-go-helper-" + hash12);
+            if (!Files.isRegularFile(targetBinary) || !Files.isExecutable(targetBinary)) {
+                compileHelperBinary(goBin, workspaceRoot, sources, cacheBinDir, targetBinary);
+            }
+            compiledHelperCache.put(cacheKey, targetBinary);
+            return targetBinary;
+        }
     }
 
     public GraphDelta indexFiles(Path workspaceRoot, List<Path> changedFiles, List<String> deletedRelativePaths) {
@@ -208,14 +221,18 @@ public final class GoHelperLauncher {
 
             ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
             ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
+            Thread outDrainer = Thread.ofVirtual().start(() -> drainStream(proc.getInputStream(), stdoutBuf));
             Thread errDrainer = Thread.ofVirtual().start(() -> drainStream(proc.getErrorStream(), stderrBuf));
-            drainStream(proc.getInputStream(), stdoutBuf);
-            errDrainer.join();
 
             if (!proc.waitFor(PROCESS_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 proc.destroyForcibly();
+                outDrainer.join(2000);
+                errDrainer.join(2000);
                 throw new IllegalStateException("vericode-go-helper " + subcommand + " timed out");
             }
+            outDrainer.join();
+            errDrainer.join();
+
             if (proc.exitValue() != 0) {
                 String errMsg = stderrBuf.toString(StandardCharsets.UTF_8).trim();
                 throw new IllegalStateException("vericode-go-helper " + subcommand + " failed (exit "
@@ -301,9 +318,10 @@ public final class GoHelperLauncher {
             Path targetBinary
     ) {
         Path tempBuildDir = null;
-        Path tempOut = cacheBinDir.resolve(targetBinary.getFileName() + ".tmp." + ProcessHandle.current().pid());
+        Path tempOut = null;
         try {
             tempBuildDir = Files.createTempDirectory("vericode-go-helper-build-");
+            tempOut = Files.createTempFile(cacheBinDir, targetBinary.getFileName() + ".tmp.", "");
             Files.writeString(tempBuildDir.resolve("go.mod"), HELPER_GO_MOD, StandardCharsets.UTF_8);
             for (Map.Entry<String, byte[]> entry : sources.entrySet()) {
                 Files.write(tempBuildDir.resolve(entry.getKey()), entry.getValue());
@@ -313,17 +331,20 @@ public final class GoHelperLauncher {
             pb.directory(tempBuildDir.toFile());
             Map<String, String> env = new LinkedHashMap<>(toolchainEnv.buildGoEnv(workspaceRoot));
             env.put("GOWORK", "off");
+            env.remove("GOFLAGS");
             pb.environment().clear();
             pb.environment().putAll(env);
             pb.redirectErrorStream(true);
 
             Process proc = pb.start();
             ByteArrayOutputStream buildOutput = new ByteArrayOutputStream();
-            drainStream(proc.getInputStream(), buildOutput);
+            Thread drainer = Thread.ofVirtual().start(() -> drainStream(proc.getInputStream(), buildOutput));
             if (!proc.waitFor(PROCESS_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 proc.destroyForcibly();
+                drainer.join(2000);
                 throw new IllegalStateException("Timed out building vericode-go-helper");
             }
+            drainer.join();
             if (proc.exitValue() != 0) {
                 throw new IllegalStateException("Failed building vericode-go-helper (exit "
                         + proc.exitValue() + "): " + buildOutput.toString(StandardCharsets.UTF_8));
@@ -336,9 +357,11 @@ public final class GoHelperLauncher {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted compiling vericode-go-helper", e);
         } finally {
-            try {
-                Files.deleteIfExists(tempOut);
-            } catch (IOException ignored) {
+            if (tempOut != null) {
+                try {
+                    Files.deleteIfExists(tempOut);
+                } catch (IOException ignored) {
+                }
             }
             deleteRecursivelyQuietly(tempBuildDir);
         }

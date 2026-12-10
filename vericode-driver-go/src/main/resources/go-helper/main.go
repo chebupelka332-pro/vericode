@@ -418,6 +418,9 @@ func guessPackageName(importPath string) string {
 	if strings.HasPrefix(last, "v") && len(last) > 1 && isAllDigits(last[1:]) && len(parts) >= 2 {
 		last = parts[len(parts)-2]
 	}
+	if dot := strings.LastIndex(last, ".v"); dot > 0 && isAllDigits(last[dot+2:]) {
+		last = last[:dot]
+	}
 	if idx := strings.LastIndex(last, "-"); idx >= 0 && idx+1 < len(last) {
 		last = last[idx+1:]
 	}

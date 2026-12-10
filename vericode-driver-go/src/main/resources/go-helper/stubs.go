@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -136,7 +137,7 @@ func buildStubVariant(filePath string, src []byte, entryMethod string, mode stub
 		targetFn.Body = &ast.BlockStmt{List: stmts}
 	}
 
-	pruneUnusedImports(file)
+	pruneUnusedImports(file, filePath)
 	if needsStubErrType && !hasTopLevelType(file, "__vcStubErr") {
 		file.Decls = append(file.Decls, buildVcStubErrTypeDecl(), buildVcStubErrMethodDecl())
 	}
@@ -148,20 +149,25 @@ func buildStubVariant(filePath string, src []byte, entryMethod string, mode stub
 	return formatted, file.Name.Name, returnsError, nil
 }
 
-func pruneUnusedImports(file *ast.File) {
-	usedIdents := make(map[string]bool)
+func pruneUnusedImports(file *ast.File, capsuleFilePath string) {
+	usedQualifiers := make(map[string]bool)
 	for _, decl := range file.Decls {
 		if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.IMPORT {
 			continue
 		}
 		ast.Inspect(decl, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok {
-				usedIdents[id.Name] = true
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := sel.X.(*ast.Ident); ok && id.Obj == nil {
+				usedQualifiers[id.Name] = true
 			}
 			return true
 		})
 	}
 
+	wsRoot, modPath := findEnclosingModuleRoot(capsuleFilePath)
 	keptDecls := make([]ast.Decl, 0, len(file.Decls))
 	keptImports := make([]*ast.ImportSpec, 0, len(file.Imports))
 	for _, decl := range file.Decls {
@@ -176,7 +182,7 @@ func pruneUnusedImports(file *ast.File) {
 			if !ok {
 				continue
 			}
-			if isImportUsed(imp, usedIdents) {
+			if isImportUsed(imp, usedQualifiers, wsRoot, modPath) {
 				keptSpecs = append(keptSpecs, imp)
 				keptImports = append(keptImports, imp)
 			}
@@ -190,25 +196,86 @@ func pruneUnusedImports(file *ast.File) {
 	file.Imports = keptImports
 }
 
-func isImportUsed(imp *ast.ImportSpec, usedIdents map[string]bool) bool {
+func isImportUsed(imp *ast.ImportSpec, usedQualifiers map[string]bool, wsRoot, modPath string) bool {
 	if imp.Name != nil {
 		if imp.Name.Name == "_" || imp.Name.Name == "." {
 			return true
 		}
-		return usedIdents[imp.Name.Name]
+		return usedQualifiers[imp.Name.Name]
 	}
 	impPath := strings.Trim(imp.Path.Value, `"`)
-	parts := strings.Split(strings.TrimSuffix(impPath, "/"), "/")
-	last := parts[len(parts)-1]
-	if usedIdents[last] || usedIdents[guessPackageName(impPath)] {
-		return true
+	if realPkg := resolveLocalDeclaredPkgName(wsRoot, modPath, impPath); realPkg != "" {
+		return usedQualifiers[realPkg]
 	}
-	if strings.HasPrefix(last, "v") && len(last) > 1 && isAllDigits(last[1:]) && len(parts) >= 2 {
-		if usedIdents[parts[len(parts)-2]] {
+	for _, candidate := range importQualifierCandidates(impPath) {
+		if usedQualifiers[candidate] {
 			return true
 		}
 	}
 	return false
+}
+
+func importQualifierCandidates(impPath string) []string {
+	parts := strings.Split(strings.TrimSuffix(impPath, "/"), "/")
+	last := parts[len(parts)-1]
+	seen := make(map[string]bool)
+	var candidates []string
+	add := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			candidates = append(candidates, s)
+		}
+	}
+	add(last)
+	add(guessPackageName(impPath))
+	if dot := strings.LastIndex(last, ".v"); dot > 0 && isAllDigits(last[dot+2:]) {
+		add(last[:dot])
+	}
+	if strings.HasPrefix(last, "v") && len(last) > 1 && isAllDigits(last[1:]) && len(parts) >= 2 {
+		add(parts[len(parts)-2])
+	}
+	return candidates
+}
+
+func findEnclosingModuleRoot(filePath string) (string, string) {
+	dir := filepath.Dir(filePath)
+	for {
+		modFile := filepath.Join(dir, "go.mod")
+		if _, err := os.Stat(modFile); err == nil {
+			modPath := readModulePath(dir)
+			if modPath != "" {
+				return dir, modPath
+			}
+			return "", ""
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", ""
+		}
+		dir = parent
+	}
+}
+
+func resolveLocalDeclaredPkgName(wsRoot, modPath, impPath string) string {
+	dir, ok := resolveModuleSubdir(wsRoot, modPath, impPath)
+	if !ok {
+		return ""
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	fset := token.NewFileSet()
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(dir, entry.Name()), nil, parser.PackageClauseOnly)
+		if err == nil && f.Name != nil {
+			return f.Name.Name
+		}
+	}
+	return ""
 }
 
 func hasTopLevelType(file *ast.File, name string) bool {

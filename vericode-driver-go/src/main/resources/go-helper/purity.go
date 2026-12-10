@@ -19,27 +19,32 @@ type checkPurityRequest struct {
 }
 
 var forbiddenStdImportsExact = map[string]bool{
-	"os":           true,
-	"os/exec":      true,
-	"io":           true,
-	"io/fs":        true,
-	"io/ioutil":    true,
-	"bufio":        true,
-	"net":          true,
-	"net/http":     true,
-	"database/sql": true,
-	"syscall":      true,
-	"unsafe":       true,
-	"reflect":      true,
-	"sync":         true,
-	"sync/atomic":  true,
-	"math/rand":    true,
-	"math/rand/v2": true,
-	"crypto/rand":  true,
+	"os":               true,
+	"os/exec":          true,
+	"os/signal":        true,
+	"os/user":          true,
+	"io":               true,
+	"io/fs":            true,
+	"io/ioutil":        true,
+	"bufio":            true,
+	"net":              true,
+	"net/http":         true,
+	"net/rpc":          true,
+	"net/smtp":         true,
+	"net/mail":         true,
+	"database/sql":     true,
+	"syscall":          true,
+	"unsafe":           true,
+	"reflect":          true,
+	"sync":             true,
+	"sync/atomic":      true,
+	"math/rand":        true,
+	"math/rand/v2":     true,
+	"crypto/rand":      true,
 }
 
 var forbiddenStdImportPrefixes = []string{
-	"os/", "io/", "net/", "database/sql/", "sync/", "math/rand/",
+	"os/", "net/http/", "net/rpc/", "database/sql/", "sync/", "math/rand/",
 }
 
 var forbiddenTimeCalls = map[string]bool{
@@ -309,6 +314,12 @@ func checkPkgVarMutation(
 	}
 }
 
+type portHints struct {
+	resolvedPortTypeIDs map[string]bool
+	astPortVars         map[string]string
+	astStructPorts      map[string]string
+}
+
 func checkCapsuleBodies(
 	fset *token.FileSet,
 	file *ast.File,
@@ -318,7 +329,7 @@ func checkCapsuleBodies(
 	v *violationSet,
 ) {
 	allowedEffects := buildAllowedEffects(spec)
-	astPortVars, astStructPorts := collectAstPortHints(file, spec)
+	hints := collectPortHints(file, loaded, importAliases, spec)
 
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -326,7 +337,7 @@ func checkCapsuleBodies(
 			continue
 		}
 		allowedNilNodes := collectAllowedNilIdents(fn)
-		walkPurityNode(fn.Body, fset, loaded, importAliases, allowedEffects, astPortVars, astStructPorts, allowedNilNodes, v)
+		walkPurityNode(fn.Body, fset, loaded, importAliases, allowedEffects, hints, allowedNilNodes, v)
 	}
 }
 
@@ -336,8 +347,7 @@ func walkPurityNode(
 	loaded *loadedPackage,
 	importAliases map[string]string,
 	allowedEffects map[string]map[string]bool,
-	astPortVars map[string]string,
-	astStructPorts map[string]string,
+	hints *portHints,
 	allowedNilNodes map[*ast.Ident]bool,
 	v *violationSet,
 ) {
@@ -365,7 +375,7 @@ func walkPurityNode(
 					"Remove channel operations from the pure capsule")
 			}
 		case *ast.CallExpr:
-			checkForbiddenCalls(node, fset, loaded, importAliases, allowedEffects, astPortVars, astStructPorts, v)
+			checkForbiddenCalls(node, fset, loaded, importAliases, allowedEffects, hints, v)
 		case *ast.AssignStmt:
 			checkBlankCallDiscard(node, fset, v)
 		case *ast.Ident:
@@ -475,8 +485,7 @@ func checkForbiddenCalls(
 	loaded *loadedPackage,
 	importAliases map[string]string,
 	allowedEffects map[string]map[string]bool,
-	astPortVars map[string]string,
-	astStructPorts map[string]string,
+	hints *portHints,
 	v *violationSet,
 ) {
 	switch fun := call.Fun.(type) {
@@ -497,7 +506,7 @@ func checkForbiddenCalls(
 				return
 			}
 		}
-		checkEffectPortCall(fun, fset, loaded, allowedEffects, astPortVars, astStructPorts, v)
+		checkEffectPortCall(fun, fset, loaded, allowedEffects, hints, v)
 	}
 }
 
@@ -543,65 +552,185 @@ func buildAllowedEffects(spec *PassportSpec) map[string]map[string]bool {
 	return effects
 }
 
-func collectAstPortHints(file *ast.File, spec *PassportSpec) (map[string]string, map[string]string) {
-	portVars := make(map[string]string)
-	structPorts := make(map[string]string)
-	if spec == nil {
-		return portVars, structPorts
+func collectPortHints(
+	file *ast.File,
+	loaded *loadedPackage,
+	importAliases map[string]string,
+	spec *PassportSpec,
+) *portHints {
+	hints := &portHints{
+		resolvedPortTypeIDs: make(map[string]bool),
+		astPortVars:         make(map[string]string),
+		astStructPorts:      make(map[string]string),
 	}
+	if spec == nil {
+		return hints
+	}
+
 	interfaceNames := make(map[string]bool)
-	structFields := make(map[string]map[string]string)
-	for _, decl := range file.Decls {
-		gd, ok := decl.(*ast.GenDecl)
-		if !ok || gd.Tok != token.TYPE {
-			continue
-		}
-		for _, s := range gd.Specs {
-			ts, ok := s.(*ast.TypeSpec)
-			if !ok {
+	structFields := make(map[string]map[string]ast.Expr)
+
+	scanFiles := []*ast.File{file}
+	if loaded != nil && len(loaded.files) > 0 {
+		scanFiles = loaded.files
+	}
+	for _, f := range scanFiles {
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
 				continue
 			}
-			switch t := ts.Type.(type) {
-			case *ast.InterfaceType:
-				interfaceNames[ts.Name.Name] = true
-			case *ast.StructType:
-				if t.Fields != nil {
-					fm := make(map[string]string)
-					for _, f := range t.Fields.List {
-						tName := baseIdentName(f.Type)
-						for _, n := range f.Names {
-							fm[n.Name] = tName
+			for _, s := range gd.Specs {
+				ts, ok := s.(*ast.TypeSpec)
+				if !ok {
+					continue
+				}
+				switch t := ts.Type.(type) {
+				case *ast.InterfaceType:
+					interfaceNames[ts.Name.Name] = true
+				case *ast.StructType:
+					if t.Fields != nil {
+						fm := make(map[string]ast.Expr)
+						for _, field := range t.Fields.List {
+							for _, n := range field.Names {
+								fm[n.Name] = field.Type
+							}
 						}
+						structFields[ts.Name.Name] = fm
 					}
-					structFields[ts.Name.Name] = fm
 				}
 			}
 		}
 	}
+
+	var entryFn *ast.FuncDecl
 	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != spec.EntryMethod || fn.Type.Params == nil {
-			continue
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == spec.EntryMethod {
+			entryFn = fn
+			break
 		}
-		for _, param := range fn.Type.Params.List {
-			tName := baseIdentName(param.Type)
-			if interfaceNames[tName] {
+	}
+	if entryFn == nil {
+		return hints
+	}
+
+	externalPortTypes := make(map[string]bool)
+	inspectPortFieldList := func(fields *ast.FieldList) {
+		if fields == nil {
+			return
+		}
+		for _, param := range fields.List {
+			if portLabel, isPort := classifyPortExpr(param.Type, loaded, interfaceNames, importAliases); isPort {
 				for _, n := range param.Names {
-					portVars[n.Name] = tName
+					hints.astPortVars[n.Name] = portLabel
 				}
+				externalPortTypes[portLabel] = true
+				continue
 			}
+			tName := baseIdentName(param.Type)
 			if fm, isStruct := structFields[tName]; isStruct {
 				for _, pn := range param.Names {
-					for fnName, ftName := range fm {
-						if interfaceNames[ftName] {
-							structPorts[pn.Name+"."+fnName] = ftName
+					for fnName, fTypeExpr := range fm {
+						if portLabel, isPort := classifyPortExpr(fTypeExpr, loaded, interfaceNames, importAliases); isPort {
+							hints.astStructPorts[pn.Name+"."+fnName] = portLabel
+							externalPortTypes[portLabel] = true
 						}
 					}
 				}
 			}
 		}
 	}
-	return portVars, structPorts
+	inspectPortFieldList(entryFn.Recv)
+	inspectPortFieldList(entryFn.Type.Params)
+
+	if len(externalPortTypes) > 0 {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Type.Params == nil {
+				continue
+			}
+			for _, param := range fn.Type.Params.List {
+				if portLabel, isPort := classifyPortExpr(param.Type, loaded, interfaceNames, importAliases); isPort && externalPortTypes[portLabel] {
+					for _, n := range param.Names {
+						hints.astPortVars[n.Name] = portLabel
+					}
+				}
+			}
+		}
+	}
+
+	return hints
+}
+
+func classifyPortExpr(
+	expr ast.Expr,
+	loaded *loadedPackage,
+	localInterfaces map[string]bool,
+	importAliases map[string]string,
+) (string, bool) {
+	unwrapped := unwrapParens(expr)
+	if star, isStar := unwrapped.(*ast.StarExpr); isStar {
+		unwrapped = unwrapParens(star.X)
+	}
+	if loaded != nil && loaded.info != nil {
+		if resolved := loaded.info.TypeOf(unwrapped); isValidResolvedType(resolved) {
+			for {
+				p, ok := resolved.(*types.Pointer)
+				if !ok {
+					break
+				}
+				resolved = p.Elem()
+			}
+			if _, isTP := resolved.(*types.TypeParam); isTP {
+				return "", false
+			}
+			iface, isIface := resolved.Underlying().(*types.Interface)
+			if !isIface {
+				return "", false
+			}
+			errType := types.Universe.Lookup("error").Type()
+			if types.Identical(resolved, errType) || iface.NumMethods() == 0 {
+				return "", false
+			}
+			cands := portTypeCandidates(resolved)
+			if len(cands) > 0 {
+				return cands[0], true
+			}
+			return resolved.String(), true
+		}
+	}
+
+	switch t := unwrapped.(type) {
+	case *ast.Ident:
+		if localInterfaces[t.Name] {
+			return t.Name, true
+		}
+	case *ast.SelectorExpr:
+		if pkgIdent, ok := t.X.(*ast.Ident); ok {
+			if impPath, exists := importAliases[pkgIdent.Name]; exists && isExternalNonStdImport(impPath) {
+				return pkgIdent.Name + "." + t.Sel.Name, true
+			}
+		}
+	}
+	return "", false
+}
+
+func isExternalNonStdImport(impPath string) bool {
+	firstSeg := impPath
+	if idx := strings.Index(impPath, "/"); idx >= 0 {
+		firstSeg = impPath[:idx]
+	}
+	return strings.Contains(firstSeg, ".")
+}
+
+func isValidResolvedType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	if b, ok := t.(*types.Basic); ok && b.Kind() == types.Invalid {
+		return false
+	}
+	return true
 }
 
 func checkEffectPortCall(
@@ -609,21 +738,23 @@ func checkEffectPortCall(
 	fset *token.FileSet,
 	loaded *loadedPackage,
 	allowedEffects map[string]map[string]bool,
-	astPortVars map[string]string,
-	astStructPorts map[string]string,
+	hints *portHints,
 	v *violationSet,
 ) {
 	methodName := sel.Sel.Name
 	line := fset.Position(sel.Pos()).Line
 
 	if loaded != nil && loaded.info != nil {
-		if recvType := loaded.info.TypeOf(sel.X); recvType != nil {
+		if recvType := loaded.info.TypeOf(sel.X); isValidResolvedType(recvType) {
 			for {
 				p, ok := recvType.(*types.Pointer)
 				if !ok {
 					break
 				}
 				recvType = p.Elem()
+			}
+			if _, isTP := recvType.(*types.TypeParam); isTP {
+				return
 			}
 			iface, isIface := recvType.Underlying().(*types.Interface)
 			if !isIface {
@@ -634,13 +765,15 @@ func checkEffectPortCall(
 				return
 			}
 			candidates := portTypeCandidates(recvType)
-			if !isEffectMethodAllowed(candidates, methodName, allowedEffects) {
-				portLabel := recvType.String()
-				if len(candidates) > 0 {
-					portLabel = candidates[0]
+			if isKnownPortOrMatchesEffects(sel.X, candidates, hints) {
+				if !isEffectMethodAllowed(candidates, methodName, allowedEffects) {
+					portLabel := recvType.String()
+					if len(candidates) > 0 {
+						portLabel = candidates[0]
+					}
+					v.add("VC-PURE-05", "Undeclared effect port call "+portLabel+"."+methodName+"()", line,
+						"Declare port "+portLabel+" and method "+methodName+" in the Passport YAML effects section")
 				}
-				v.add("VC-PURE-05", "Undeclared effect port call "+portLabel+"."+methodName+"()", line,
-					"Declare port "+portLabel+" and method "+methodName+" in the Passport YAML effects section")
 			}
 			return
 		}
@@ -648,22 +781,59 @@ func checkEffectPortCall(
 
 	switch rx := sel.X.(type) {
 	case *ast.Ident:
-		if portName, ok := astPortVars[rx.Name]; ok {
-			if !isEffectMethodAllowed([]string{portName}, methodName, allowedEffects) {
+		if portName, ok := hints.astPortVars[rx.Name]; ok {
+			cands := candidatesForAstPortLabel(portName)
+			if !isEffectMethodAllowed(cands, methodName, allowedEffects) {
 				v.add("VC-PURE-05", "Undeclared effect port call "+portName+"."+methodName+"()", line,
 					"Declare port "+portName+" and method "+methodName+" in the Passport YAML effects section")
 			}
 		}
 	case *ast.SelectorExpr:
 		if base, ok := rx.X.(*ast.Ident); ok {
-			if portName, ok := astStructPorts[base.Name+"."+rx.Sel.Name]; ok {
-				if !isEffectMethodAllowed([]string{portName}, methodName, allowedEffects) {
+			if portName, ok := hints.astStructPorts[base.Name+"."+rx.Sel.Name]; ok {
+				cands := candidatesForAstPortLabel(portName)
+				if !isEffectMethodAllowed(cands, methodName, allowedEffects) {
 					v.add("VC-PURE-05", "Undeclared effect port call "+portName+"."+methodName+"()", line,
 						"Declare port "+portName+" and method "+methodName+" in the Passport YAML effects section")
 				}
 			}
 		}
 	}
+}
+
+func isKnownPortOrMatchesEffects(expr ast.Expr, candidates []string, hints *portHints) bool {
+	switch rx := unwrapParens(expr).(type) {
+	case *ast.Ident:
+		if _, ok := hints.astPortVars[rx.Name]; ok {
+			return true
+		}
+	case *ast.SelectorExpr:
+		if base, ok := rx.X.(*ast.Ident); ok {
+			if _, ok := hints.astStructPorts[base.Name+"."+rx.Sel.Name]; ok {
+				return true
+			}
+		}
+	}
+	for _, c := range candidates {
+		for _, astLabel := range hints.astPortVars {
+			if matchesPortKey(astLabel, []string{c}) {
+				return true
+			}
+		}
+		for _, astLabel := range hints.astStructPorts {
+			if matchesPortKey(astLabel, []string{c}) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func candidatesForAstPortLabel(portLabel string) []string {
+	if idx := strings.LastIndex(portLabel, "."); idx >= 0 {
+		return []string{portLabel[idx+1:], portLabel}
+	}
+	return []string{portLabel}
 }
 
 func portTypeCandidates(t types.Type) []string {

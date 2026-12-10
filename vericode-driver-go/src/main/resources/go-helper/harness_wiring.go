@@ -59,43 +59,68 @@ func runCheckHarness(raw []byte) (ViolationsResponse, error) {
 		fnStartLine := fset.Position(fn.Pos()).Line
 		fnEndLine := fset.Position(fn.End()).Line
 
+		tReceivers := collectTestingReceivers(fset, fn.Type.Params)
 		hasSkip := false
 		skipLine := fnStartLine
 		hasAssert := false
 		var ruleCalls []string
 
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
+		var walkHarness func(node ast.Node, vcReceivers map[string]bool)
+		walkHarness = func(node ast.Node, vcReceivers map[string]bool) {
+			if node == nil {
+				return
 			}
-			switch fun := call.Fun.(type) {
-			case *ast.Ident:
-				if fun.Name == "vcForAll" || fun.Name == "vcCheckRule" {
-					hasAssert = true
-					if len(call.Args) >= 2 {
-						if lit, ok := call.Args[1].(*ast.BasicLit); ok && lit.Kind == token.STRING {
-							if unq, err := strconv.Unquote(lit.Value); err == nil && unq != "" {
-								ruleCalls = append(ruleCalls, unq)
+			ast.Inspect(node, func(n ast.Node) bool {
+				if n == nil {
+					return false
+				}
+				if lit, ok := n.(*ast.FuncLit); ok && n != node {
+					nextVc := copyBoolMap(vcReceivers)
+					collectVcCheckReceivers(fset, lit.Type.Params, nextVc)
+					walkHarness(lit.Body, nextVc)
+					return false
+				}
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				funExpr := unwrapGenericIndex(call.Fun)
+				switch fun := funExpr.(type) {
+				case *ast.Ident:
+					if fun.Name == "vcForAll" || fun.Name == "vcCheckRule" {
+						hasAssert = true
+						if len(call.Args) >= 2 {
+							if lit, ok := call.Args[1].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+								if unq, err := strconv.Unquote(lit.Value); err == nil && unq != "" {
+									ruleCalls = append(ruleCalls, unq)
+								}
 							}
 						}
 					}
+				case *ast.SelectorExpr:
+					recvIdent, ok := unwrapParens(fun.X).(*ast.Ident)
+					if !ok {
+						return true
+					}
+					sel := fun.Sel.Name
+					if tReceivers[recvIdent.Name] {
+						if sel == "Skip" || sel == "SkipNow" || sel == "Skipf" {
+							hasSkip = true
+							skipLine = fset.Position(call.Pos()).Line
+						}
+						if isTestingAssertionMethod(sel) {
+							hasAssert = true
+						}
+					} else if vcReceivers[recvIdent.Name] {
+						if isVcCheckAssertionMethod(sel) {
+							hasAssert = true
+						}
+					}
 				}
-			case *ast.SelectorExpr:
-				sel := fun.Sel.Name
-				if sel == "Skip" || sel == "SkipNow" || sel == "Skipf" {
-					hasSkip = true
-					skipLine = fset.Position(call.Pos()).Line
-				}
-				if strings.HasPrefix(sel, "Error") ||
-					strings.HasPrefix(sel, "Fatal") ||
-					strings.HasPrefix(sel, "Fail") ||
-					strings.HasPrefix(sel, "Assert") {
-					hasAssert = true
-				}
-			}
-			return true
-		})
+				return true
+			})
+		}
+		walkHarness(fn.Body, map[string]bool{})
 
 		if hasSkip {
 			v.add("VC-ANTI-01", "t.Skip* is forbidden in verification harness test "+fn.Name.Name, skipLine,
@@ -136,6 +161,72 @@ func runCheckHarness(raw []byte) (ViolationsResponse, error) {
 	}
 
 	return ViolationsResponse{Violations: v.items}, nil
+}
+
+func unwrapGenericIndex(expr ast.Expr) ast.Expr {
+	for {
+		switch t := unwrapParens(expr).(type) {
+		case *ast.IndexExpr:
+			expr = t.X
+		case *ast.IndexListExpr:
+			expr = t.X
+		default:
+			return expr
+		}
+	}
+}
+
+func collectTestingReceivers(fset *token.FileSet, params *ast.FieldList) map[string]bool {
+	out := make(map[string]bool)
+	if params == nil {
+		return out
+	}
+	for _, field := range params.List {
+		tStr := exprToString(fset, field.Type)
+		if strings.HasSuffix(tStr, "testing.T") || strings.HasSuffix(tStr, "testing.TB") {
+			for _, n := range field.Names {
+				out[n.Name] = true
+			}
+		}
+	}
+	return out
+}
+
+func collectVcCheckReceivers(fset *token.FileSet, params *ast.FieldList, out map[string]bool) {
+	if params == nil {
+		return
+	}
+	for _, field := range params.List {
+		if baseIdentName(field.Type) == "VcCheck" {
+			for _, n := range field.Names {
+				out[n.Name] = true
+			}
+		}
+	}
+}
+
+func copyBoolMap(src map[string]bool) map[string]bool {
+	dst := make(map[string]bool, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func isTestingAssertionMethod(sel string) bool {
+	switch sel {
+	case "Error", "Errorf", "Fatal", "Fatalf", "Fail", "FailNow":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVcCheckAssertionMethod(sel string) bool {
+	if strings.HasPrefix(sel, "Assert") {
+		return true
+	}
+	return isTestingAssertionMethod(sel)
 }
 
 func extractRuleComments(text string, out map[string]bool) {

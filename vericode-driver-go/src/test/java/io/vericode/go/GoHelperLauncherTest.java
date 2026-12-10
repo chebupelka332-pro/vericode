@@ -25,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -33,12 +34,25 @@ class GoHelperLauncherTest {
     @TempDir
     Path tempDir;
 
-    private GoHelperLauncher newIsolatedLauncher(Path workspace) throws IOException {
+    private GoHelperLauncher newIsolatedLauncher() throws IOException {
         Path vault = Files.createDirectories(tempDir.resolve("vault"));
         Map<String, String> env = new LinkedHashMap<>(System.getenv());
         env.put("VERICODE_VAULT_DIR", vault.toString());
         GoToolchainEnv toolchainEnv = new GoToolchainEnv(env);
         return new GoHelperLauncher(toolchainEnv, env);
+    }
+
+    @Test
+    void helperSourceFilesListMatchesAllGoResources() throws IOException {
+        Path resDir = Path.of("src/main/resources/go-helper");
+        try (Stream<Path> files = Files.list(resDir)) {
+            List<String> actualGoFiles = files
+                    .filter(Files::isRegularFile)
+                    .map(p -> p.getFileName().toString())
+                    .filter(name -> name.endsWith(".go"))
+                    .toList();
+            assertThat(GoHelperLauncher.HELPER_SOURCE_FILES).containsExactlyInAnyOrderElementsOf(actualGoFiles);
+        }
     }
 
     @Test
@@ -70,7 +84,7 @@ class GoHelperLauncherTest {
         Path workspace = Files.createDirectories(tempDir.resolve("ws-gowork"));
         Files.writeString(workspace.resolve("go.work"), "go 1.22\nuse ./nonexistent-dir\n", StandardCharsets.UTF_8);
 
-        GoHelperLauncher launcher = newIsolatedLauncher(workspace);
+        GoHelperLauncher launcher = newIsolatedLauncher();
         Path bin1 = launcher.ensureCompiledHelper(workspace);
         Path bin2 = launcher.ensureCompiledHelper(workspace);
 
@@ -130,6 +144,18 @@ class GoHelperLauncherTest {
                     "example.com/shop/internal/ports"
                 )
 
+                type Cache interface {
+                    Get(key string) string
+                }
+
+                func ReadCache(c Cache) string {
+                    return c.Get("user:1")
+                }
+
+                func RegisterRoutes(mux *http.ServeMux) {
+                    mux.HandleFunc("/refund", func(w http.ResponseWriter, r *http.Request) {})
+                }
+
                 func HandleRefund(w http.ResponseWriter, r *http.Request, port ports.OrderPort) {
                     _, _ = billing.ExecuteRefund(billing.RefundCmd{OrderID: "1"}, port)
                 }
@@ -138,7 +164,7 @@ class GoHelperLauncherTest {
         Path ignoredTest = ws.resolve("internal/billing/refund_test.go");
         Files.writeString(ignoredTest, "package billing\nfunc TestIgnored() {}\n", StandardCharsets.UTF_8);
 
-        GoHelperLauncher launcher = newIsolatedLauncher(ws);
+        GoHelperLauncher launcher = newIsolatedLauncher();
         GraphDelta delta = launcher.indexFiles(
                 ws,
                 List.of(portsFile, capsuleFile, httpFile, ignoredTest),
@@ -166,12 +192,14 @@ class GoHelperLauncherTest {
         IndexedFileDelta httpDelta = delta.upsertedFiles().stream()
                 .filter(d -> d.relativePath().equals("internal/http/handler.go"))
                 .findFirst().orElseThrow();
+        assertThat(httpDelta.nodes()).anyMatch(n -> n.name().equals("ReadCache") && n.kind() == NodeKind.METHOD);
+        assertThat(httpDelta.nodes()).anyMatch(n -> n.name().equals("RegisterRoutes") && n.kind() == NodeKind.ENDPOINT);
         assertThat(httpDelta.nodes()).anyMatch(n -> n.name().equals("HandleRefund") && n.kind() == NodeKind.ENDPOINT);
         assertThat(httpDelta.edges()).anyMatch(e -> e.kind() == EdgeKind.CALLS && e.toId().equals("internal/billing.ExecuteRefund"));
     }
 
     @Test
-    void checkCapsulePurityAllowsIdiomaticGoAndCatchesAllPurityRules() throws IOException {
+    void checkCapsulePurityAllowsIdiomaticGoAndCatchesAllPurityRulesIncludingExternalPorts() throws IOException {
         Path ws = Files.createDirectories(tempDir.resolve("ws-purity"));
         Files.writeString(ws.resolve("go.mod"), "module example.com/app\n\ngo 1.22\n", StandardCharsets.UTF_8);
 
@@ -205,6 +233,9 @@ class GoHelperLauncherTest {
 
                 import (
                     "errors"
+                    "fmt"
+                    "net/netip"
+                    "net/url"
                     "time"
                     "example.com/app/internal/ports"
                 )
@@ -221,7 +252,25 @@ class GoHelperLauncherTest {
                     Orders ports.OrderPort
                 }
 
-                func ExecuteRefund(cmd RefundCmd, deps Deps, flags map[string]bool) ([]int64, error) {
+                type StringerConstraint interface {
+                    String() string
+                }
+
+                func formatVal[T StringerConstraint](v T) string {
+                    return v.String()
+                }
+
+                func ExecuteRefund(cmd RefundCmd, deps Deps, flags map[string]bool, rawAny any, errCheck error) ([]int64, error) {
+                    if errCheck == nil && rawAny != nil {
+                        escaped := url.PathEscape(cmd.ID)
+                        addr := netip.IPv4Unspecified()
+                        _, _ = escaped, addr
+                    }
+                    if s, ok := rawAny.(string); ok {
+                        _ = s
+                    }
+                    var localStr fmt.Stringer
+                    _ = localStr
                     if _, ok := flags[cmd.ID]; !ok {
                         return nil, ErrInvalid
                     }
@@ -239,7 +288,7 @@ class GoHelperLauncherTest {
                 }
                 """, StandardCharsets.UTF_8);
 
-        GoHelperLauncher launcher = newIsolatedLauncher(ws);
+        GoHelperLauncher launcher = newIsolatedLauncher();
         List<ViolationItem> cleanViolations = launcher.checkCapsulePurity(ws, cleanCapsule, spec, VericodeConfig.defaults());
         assertThat(cleanViolations).isEmpty();
 
@@ -250,6 +299,7 @@ class GoHelperLauncherTest {
                 import (
                     "os"
                     "time"
+                    "github.com/acme/ext"
                     "gorm.io/gorm"
                     "example.com/app/internal/ports"
                 )
@@ -260,7 +310,7 @@ class GoHelperLauncherTest {
 
                 func (s *State) Mutate() {}
 
-                func ExecuteRefund(cmd *RefundCmd, port ports.OrderPort, db *gorm.DB) ([]int64, error) {
+                func ExecuteRefund(cmd *RefundCmd, port ports.OrderPort, extRepo ext.Repo, db *gorm.DB) ([]int64, error) {
                     //nolint:all
                     globalCount++
                     _ = os.Getenv("HOME")
@@ -268,6 +318,7 @@ class GoHelperLauncherTest {
                     go func() {}()
                     ch := make(chan int)
                     _ = port.DeleteAll()
+                    _ = extRepo.ForceDelete(cmd.ID)
                     defer func() { _ = recover() }()
                     if true {
                         return nil, nil
@@ -281,6 +332,10 @@ class GoHelperLauncherTest {
         List<ViolationItem> dirtyViolations = launcher.checkCapsulePurity(ws, dirtyCapsule, spec, VericodeConfig.defaults());
         List<String> ruleIds = dirtyViolations.stream().map(ViolationItem::ruleId).toList();
         assertThat(ruleIds).contains("VC-PURE-01", "VC-PURE-02", "VC-PURE-03", "VC-PURE-04", "VC-PURE-05", "VC-ANTI-01");
+        assertThat(dirtyViolations)
+                .anyMatch(v -> v.ruleId().equals("VC-PURE-02") && v.line() == 28);
+        assertThat(dirtyViolations)
+                .anyMatch(v -> v.ruleId().equals("VC-PURE-05") && v.ruleText().contains("ext.Repo.ForceDelete"));
     }
 
     @Test
@@ -346,20 +401,23 @@ class GoHelperLauncherTest {
 
                 // @ChecksRule("R2")
                 func TestR2(t *testing.T) {
-                    vcForAll(t, "R3", func(c *VcCheck, x int) {
-                        c.Assert(x >= 0, "ok")
+                    vcForAll[PayInput](t, "R3", func(c *VcCheck, x PayInput) {
+                        c.Assert(x.Amount >= 0, "ok")
                     })
                 }
                 """, StandardCharsets.UTF_8);
 
-        GoHelperLauncher launcher = newIsolatedLauncher(ws);
+        GoHelperLauncher launcher = newIsolatedLauncher();
         assertThat(launcher.checkHarnessCoverage(goodHarness, spec)).isEmpty();
 
         Path badHarness = ws.resolve(".vericode/harnesses/PayBad_check_test.go");
         Files.writeString(badHarness, """
                 package billing
 
-                import "testing"
+                import (
+                    "fmt"
+                    "testing"
+                )
 
                 //vericode:rule R1
                 func TestR1(t *testing.T) {
@@ -368,6 +426,8 @@ class GoHelperLauncherTest {
 
                 //vericode:rule R2
                 func TestR2(t *testing.T) {
+                    _ = fmt.Errorf("not a test assertion")
+                    _ = t.Failed()
                 }
                 """, StandardCharsets.UTF_8);
         List<ViolationItem> harnessViolations = launcher.checkHarnessCoverage(badHarness, spec);
@@ -456,7 +516,7 @@ class GoHelperLauncherTest {
     }
 
     @Test
-    void generateStubsEmitsAllVariantsAndPrunesUnusedImportsAndCompiles() throws IOException {
+    void generateStubsEmitsAllVariantsAndPrunesUnusedImportsEvenWithShadowingParamNames() throws IOException {
         Path ws = Files.createDirectories(tempDir.resolve("ws-stubs"));
         Files.writeString(ws.resolve("go.mod"), "module example.com/stubs\n\ngo 1.22\n", StandardCharsets.UTF_8);
 
@@ -471,16 +531,18 @@ class GoHelperLauncherTest {
                     "strings"
                 )
 
-                var ErrEmpty = errors.New("empty")
-
                 type Result struct {
                     Label string
+                }
+
+                func helperUsingParamNamedErrors(errors []string) int {
+                    return len(errors)
                 }
 
                 func Compute(name string) (Result, error) {
                     cleaned := strings.TrimSpace(name)
                     if cleaned == "" {
-                        return Result{}, ErrEmpty
+                        return Result{}, errors.New("empty")
                     }
                     return Result{Label: fmt.Sprintf("hi:%s", cleaned)}, nil
                 }
@@ -490,22 +552,25 @@ class GoHelperLauncherTest {
                 }
                 """, StandardCharsets.UTF_8);
 
-        GoHelperLauncher launcher = newIsolatedLauncher(ws);
+        GoHelperLauncher launcher = newIsolatedLauncher();
         StubVariants errStubs = launcher.generateStubs(capsule, "Compute");
 
         assertThat(errStubs.packageName()).isEqualTo("billing");
         assertThat(errStubs.panicStubSource())
                 .contains("panic(\"vericode_stub\")")
+                .doesNotContain("\"errors\"")
                 .doesNotContain("\"fmt\"")
                 .doesNotContain("\"strings\"")
-                .contains("\"errors\"");
+                .contains("helperUsingParamNamedErrors(errors []string)");
         assertThat(errStubs.zeroReturnStubSource())
                 .contains("__vcStubErr(\"vericode_stub\")")
+                .doesNotContain("\"errors\"")
                 .doesNotContain("\"fmt\"")
                 .doesNotContain("\"strings\"");
         assertThat(errStubs.nilErrorStubSource())
                 .isNotNull()
                 .contains("return __vcZ0, nil")
+                .doesNotContain("\"errors\"")
                 .doesNotContain("\"fmt\"")
                 .doesNotContain("\"strings\"");
 
@@ -516,10 +581,35 @@ class GoHelperLauncherTest {
         StubVariants noErrStubs = launcher.generateStubs(capsule, "PureNoErr");
         assertThat(noErrStubs.nilErrorStubSource()).isNull();
         assertThat(noErrStubs.zeroReturnStubSource()).contains("var __vcZ0 int");
+
+        Path yamlCapsule = ws.resolve("billing/yaml_capsule.go");
+        Files.writeString(yamlCapsule, """
+                package billing
+
+                import (
+                    "errors"
+                    "gopkg.in/yaml.v3"
+                )
+
+                func KeepYaml() yaml.Node {
+                    return yaml.Node{}
+                }
+
+                func Parse(errors []string) error {
+                    if len(errors) == 0 {
+                        return nil
+                    }
+                    return nil
+                }
+                """, StandardCharsets.UTF_8);
+        StubVariants yamlStubs = launcher.generateStubs(yamlCapsule, "Parse");
+        assertThat(yamlStubs.panicStubSource())
+                .contains("\"gopkg.in/yaml.v3\"")
+                .doesNotContain("\"errors\"");
     }
 
     @Test
-    void generateSwitchMutantsPreservesShortCircuitSkipsConstAndStringsAndChecksInnermostFuncType() throws IOException {
+    void generateSwitchMutantsPreservesShortCircuitAvoidsBlowupAndZeroDivAndKillsSpecificMutants() throws IOException {
         Path ws = Files.createDirectories(tempDir.resolve("ws-mutants"));
         Files.writeString(ws.resolve("go.mod"), "module example.com/mutants\n\ngo 1.22\n", StandardCharsets.UTF_8);
 
@@ -544,7 +634,7 @@ class GoHelperLauncherTest {
                         return 0, "", ErrBad
                     }
                     label := s + "_ok"
-                    sum := a + b
+                    sum := a + b + (a * 0)
                     ok := a > 0 && guard()
                     pred := func(x int64) bool {
                         return x == 1
@@ -558,12 +648,18 @@ class GoHelperLauncherTest {
                     return sum, label, nil
                 }
 
+                func ChainedExpr(a, b, c, d, e, f, g, h bool, x1, x2, x3, x4, x5, x6, x7, x8 int64) (bool, int64) {
+                    cond := a && b && c && d && e && f && g && h
+                    total := x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8
+                    return cond, total
+                }
+
                 func Forward() (int64, error) {
                     return helper()
                 }
                 """, StandardCharsets.UTF_8);
 
-        GoHelperLauncher launcher = newIsolatedLauncher(ws);
+        GoHelperLauncher launcher = newIsolatedLauncher();
         MutantPlan plan = launcher.generateSwitchMutants(ws, capsule, "Evaluate");
 
         assertThat(plan.packageName()).isEqualTo("logic");
@@ -572,7 +668,10 @@ class GoHelperLauncherTest {
                 .contains("__vcMut_cond(")
                 .contains("__vcMut_syscall")
                 .contains("s + \"_ok\"")
-                .doesNotContain("s - \"_ok\"");
+                .doesNotContain("s - \"_ok\"")
+                .doesNotContain(" / 0");
+
+        assertThat(plan.instrumentedSource().length()).isLessThan(12000);
 
         List<MutantSite> sites = plan.mutants();
         assertThat(sites).isNotEmpty();
@@ -600,32 +699,36 @@ class GoHelperLauncherTest {
                         t.Fatalf("unexpected: %d %s %v", res, label, err)
                     }
                     res, label, err = Evaluate(0, 5, "x", panickingGuard)
-                    if err != ErrBad {
+                    if err != ErrBad || res != 0 || label != "" {
                         t.Fatalf("expected ErrBad for a==0")
                     }
                     res, label, err = Evaluate(2, 3, "x", func() bool { return true })
                     if err != nil || res != 5 || label != "x_ok" {
                         t.Fatalf("unexpected normal result: %d %s %v", res, label, err)
                     }
-                    defer func() {
-                        if r := recover(); r != nil {
-                            t.Fatalf("short-circuit evaluated guard when a<=0? %v", r)
-                        }
-                    }()
-                    _, _, _ = Evaluate(1, 1, "x", func() bool { return true })
+                    res, label, err = Evaluate(2, 3, "x", func() bool { return false })
+                    if err != ErrBad || res != 0 || label != "x_ok" {
+                        t.Fatalf("expected ErrBad when guard false")
+                    }
                 }
                 """, StandardCharsets.UTF_8);
 
         Files.writeString(capsule, plan.instrumentedSource(), StandardCharsets.UTF_8);
         assertGoTestPasses(ws, "./logic", Map.of());
 
-        long killed = 0;
-        for (MutantSite site : sites) {
-            if (!runGoTestExpectExit(ws, "./logic", Map.of("VERICODE_MUTANT_ID", site.id()))) {
-                killed++;
-            }
-        }
-        assertThat(killed).isGreaterThan(0);
+        List<MutantSite> line16ErrMutants = sites.stream()
+                .filter(m -> m.isErrorReturn() && m.line() == 16)
+                .toList();
+        assertThat(line16ErrMutants).hasSize(1);
+        assertThat(runGoTestExpectExit(ws, "./logic", Map.of("VERICODE_MUTANT_ID", line16ErrMutants.get(0).id())))
+                .isFalse();
+
+        List<MutantSite> line15RelMutants = sites.stream()
+                .filter(m -> m.line() == 15 && m.mutator().equals("RELATIONAL"))
+                .toList();
+        assertThat(line15RelMutants).hasSize(1);
+        assertThat(runGoTestExpectExit(ws, "./logic", Map.of("VERICODE_MUTANT_ID", line15RelMutants.get(0).id())))
+                .isFalse();
     }
 
     private void assertCompilesWithGo(Path workspace, Path fileToOverwrite, String content) throws IOException {

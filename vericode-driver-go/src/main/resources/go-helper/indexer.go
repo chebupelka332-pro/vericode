@@ -247,9 +247,13 @@ func isEndpointFunc(fset *token.FileSet, fn *ast.FuncDecl) bool {
 				return true
 			}
 			if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-				if routerMethods[sel.Sel.Name] {
-					found = true
-					return false
+				if routerMethods[sel.Sel.Name] && len(call.Args) >= 1 {
+					if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if unq, err := strconv.Unquote(lit.Value); err == nil && strings.HasPrefix(unq, "/") {
+							found = true
+							return false
+						}
+					}
 				}
 			}
 			return true
