@@ -12,3 +12,4 @@ Vericode enforces zero-drift intent crystallization and out-of-band verification
    - `WIRING`: `targetClassFile`, `.vericode/`, and `lockedPaths` are frozen. Wire only thin adapters/controllers, then call `vericode_wire_check`.
    - `AWAITING_HUMAN`: Explain `awaitingReason` clearly and wait for explicit human unlock (`vericode unlock` or prompt confirmation).
 3. **Never bypass locks** via shell commands, relative path traversal, or editing `.vericode/` internal JSON/DB files. Use `vericode_request_unlock` if a spec/port change is needed.
+4. **Maintain `HANDOFF.md` continuously (Vericode repo only):** When working inside the Vericode repository itself (where `HANDOFF.md` exists at the repository root), update `HANDOFF.md` throughout the conversation whenever project state, commits/tags, architectural decisions, environment facts, pitfalls, or next steps change, so the user can restart the session at any moment without losing context.
