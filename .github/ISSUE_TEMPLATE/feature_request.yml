@@ -1,0 +1,32 @@
+name: Feature / Roadmap Item
+description: Propose a new verifier capability, language driver, or DX improvement
+title: ""
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Core Engine & Intent Crystallization
+        - Java Driver
+        - Go Driver
+        - New Language Driver (Kotlin / TypeScript / Rust / Python)
+        - Hooks, Skills & Host CLI UX
+        - CI Gate & Distribution
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal & Motivation
+      description: What developer friction or verification gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Design / Acceptance Criteria
+      description: Key invariants, zero-intrusion constraints, and how we verify completion.
+    validations:
+      required: true

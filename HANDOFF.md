@@ -1,6 +1,6 @@
 # HANDOFF — Vericode
 
-**Снимок состояния:** 2026-12-10 | **Ветка:** `main` (`v0.2.0`) | **Предыдущие теги:** `v0.1.0`, `v0.1.1`, `v0.1.2` | **Активные worktrees:** нет
+**Снимок состояния:** 2026-12-12 | **Ветка:** `main` (`v0.2.0`) | **Теги:** `v0.1.0`, `v0.1.1`, `v0.1.2`, `v0.2.0` | **Активные worktrees:** нет
 
 ---
 
@@ -33,7 +33,7 @@
 | `vericode-cli` (Stdio MCP-сервер 7 тулов, Picocli CLI, `HostSetupInstaller`, E2E-тесты `EndToEndWorkflowIT` и `GoEndToEndWorkflowIT`) | готов | `vericode-cli/src/main/java/io/vericode/cli/`, `vericode-cli/build/libs/vericode-all.jar` |
 | Мульти-CLI плагин и `<10ms` хук (`Claude Code`, `Codex`, `OpenCode`, `Antigravity`) | готов | `bin/vericode`, `bin/vericode-hook`, `plugin.json`, `hooks.json`, `mcp_config.json`, `.mcp.json`, `.claude-plugin/`, `hooks/`, `index.js`, `codex/`, `skills/`, `AGENTS.md` |
 | Тесты | готовы | Java + Go driver (`MultiLanguageCoreTest`, `GoHelperLauncherTest`, `GoLanguageDriverTest`) + E2E (`EndToEndWorkflowIT`, `GoEndToEndWorkflowIT`) + Python `tests/hooks/test_vericode_hook.py` |
-| GitHub репозиторий, CI и релизы (`v0.2.0` синхронизация версий и `setup-go@v5`) | готов | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `README.md`, `CONTRIBUTING.md`, `LICENSE` |
+| GitHub репозиторий, CI и релизы (`v0.2.0` синхронизация версий и `setup-go@v5`) | готов | `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `CHANGELOG.md`, `.github/ISSUE_TEMPLATE/`, `.github/pull_request_template.md`, `scripts/sync-project-board.py` |
 | Локальная установка в Antigravity CLI | готов | Обновлено до `v0.2.0` в `~/.gemini/config/plugins/vericode` через `./bin/vericode setup --host agy` |
 | Мультирепо / `$HOME` / `SPEC_DRAFT` хотфикс (`v0.1.1`–`v0.1.2`) | готов | Исправлено после первой боевой обкатки на `/home/chebupelka/Source/shift-app` (`shift-profile/service`) |
 | `v0.2.0`: языковой драйвер для **Go** (`vericode-driver-go`) | готов | Реализованы Задачи 1–5 по `docs/plans/2026-12-10-vericode-go-driver-plan.md`, версия поднята до `0.2.0` |
@@ -61,7 +61,11 @@
 
 - Общение с пользователем — **всегда на русском языке**.
 - В коде не писать лишних комментариев (только если комментарий реально критичен или пользователь попросил явно).
-- Коммиты в стиле Conventional Commits (`feat:`, `fix:`, `docs:`, `ci:`), без `Co-Authored-By` и подобных трейлеров.
+- Коммиты в стиле Conventional Commits (`feat:`, `fix:`, `docs:`, `ci:`, `chore:`), без `Co-Authored-By` и подобных трейлеров.
+- **Порядок ведения репозитория (с 2026-12-12, правило №5 в `AGENTS.md`):**
+  - не пушить код напрямую в `main` — работать через короткоживущие ветки (`feat/*`, `fix/*`, `docs/*`, `chore/*`, `ci/*`) и Pull Requests с прохождением CI (`ci.yml`) и `Closes #<issue>` (`delete_branch_on_merge=true` включён на GitHub);
+  - все фичи, баги и техдолг вести через **GitHub Issues + Milestones** (`v0.2.1`, `v0.2.x`, `v0.3.0`, `v1.0.0`) и синхронизировать карточками на доске **GitHub Project (`Vericode Roadmap`)** через `python3 scripts/sync-project-board.py`;
+  - поддерживать `CHANGELOG.md` (`[Unreleased]` -> `[X.Y.Z]` при релизе).
 - Исходные файлы `Автономные AI-харнесы для Java-бэкендов.pdf`, `Верифицируемый Язык Программирования для LLM.pdf`, `my-view.md` и `.obsidian/` остаются только локально (уже в `.gitignore`).
 - Не коммитить `.jqwik-database` и `__pycache__/` (добавлены в `.gitignore`).
 - По ходу диалога в этом репозитории **непрерывно актуализировать `HANDOFF.md`** при любых значимых изменениях состояния, решений, коммитов, релизов, граблей или планов (закреплено правилом №4 в `AGENTS.md`).
@@ -148,6 +152,8 @@ agy plugin list
 ## 9. Полезные команды и ссылки
 
 - **Репозиторий и релизы:** `https://github.com/chebupelka332-pro/vericode`
+- **Issues и Milestones:** `gh issue list --repo chebupelka332-pro/vericode`
+- **Синхронизация доски GitHub Projects (`Vericode Roadmap`):** `python3 scripts/sync-project-board.py` (при первом запуске убедиться, что у `gh` есть scope `project`: `gh auth refresh -h github.com -s project`)
 - **Статус GitHub Actions и релизов:** `gh run list --repo chebupelka332-pro/vericode --limit 5 && gh release list --repo chebupelka332-pro/vericode`
 - **Быстро отключить/включить плагин в `agy`:** `agy plugin disable vericode` / `agy plugin enable vericode`
 - **Установленный локально плагин:** `~/.gemini/config/plugins/vericode`
