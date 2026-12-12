@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a verification bug, false positive, hook block, or CLI integration issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component / Area
+      options:
+        - Core Engine / SQLite Graph / Vault (vericode-core)
+        - Java Language Driver (vericode-driver-java)
+        - Go Language Driver (vericode-driver-go)
+        - Hook / MCP Server / Host CLI Setup (bin/vericode-hook, vericode-cli)
+        - CI / Release / Docs
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Host CLI (Antigravity / Claude Code / Codex / OpenCode), Vericode version, JDK / Go version
+      placeholder: "Linux, Antigravity CLI, Vericode v0.2.0, Temurin 21, Go 1.26"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Paste the exact error message, MCP response, or hook denial output.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Steps, workspace layout (single module / multi-repo / go.work), or capsule snippet to reproduce.
+    validations:
+      required: false
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+    validations:
+      required: true

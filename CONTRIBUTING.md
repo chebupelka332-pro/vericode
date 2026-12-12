@@ -47,9 +47,23 @@ Run a focused module or test class while iterating:
 3. Register the implementation in `META-INF/services/io.vericode.spi.LanguageDriver`.
 4. Ensure any third-party libraries invoked during MCP mode never write to `System.out` (route diagnostics to `System.err`).
 
+## Repository Workflow & Release Process
+
+1. **Track work via GitHub Issues & Project Board:**
+   - Open or claim a GitHub Issue with the appropriate `area:*` label, `priority:*` label, and target Milestone (`v0.2.1`, `v0.2.x`, `v0.3.0`, `v1.0.0`).
+   - Add the `status:in-progress` label when starting active work and run `python3 scripts/sync-project-board.py` to synchronize the **Vericode Roadmap** GitHub Project board.
+2. **Short-lived Branches & Pull Requests:**
+   - Branch off `main` using `feat/<slug>`, `fix/<slug>`, `docs/<slug>`, `chore/<slug>`, or `ci/<slug>`.
+   - Reference the tracked issue (`Closes #<number>`) in the PR description, update `CHANGELOG.md` under `## [Unreleased]`, wait for GitHub Actions CI (`ci.yml`) to pass, and merge (`gh pr merge --squash --delete-branch`).
+3. **Cutting a Release (`vX.Y.Z`):**
+   - Synchronize the version string across `build.gradle.kts`, `plugin.json`, `.claude-plugin/plugin.json`, `package.json`, `VericodeCli.java`, and `McpStdioServer.java`.
+   - Move `## [Unreleased]` notes into `## [X.Y.Z] - YYYY-MM-DD` in `CHANGELOG.md`.
+   - Merge to `main`, create an annotated tag `git tag -a vX.Y.Z -m "Release vX.Y.Z: ..."`, push the tag to trigger `.github/workflows/release.yml`, close the completed Milestone, and run `python3 scripts/sync-project-board.py`.
+
 ## Pull Request Checklist
 
 - All Gradle tests (`./gradlew --no-daemon test shadowJar`) and hook tests (`python3 -m unittest discover -s tests/hooks -v`) pass.
 - No modifications are required in target projects (`Zero-Dependency Drop-In` contract).
 - `bin/vericode mcp` preserves strict stdio JSON-RPC purity (no stray stdout output).
-- Clean conventional commits (`feat:`, `fix:`, `test:`, `docs:`, `ci:`), no generated `.jqwik-database` or `.vericode/` artifacts committed.
+- `CHANGELOG.md` (and `HANDOFF.md` when architecture/state changes) updated.
+- Clean conventional commits (`feat:`, `fix:`, `test:`, `docs:`, `ci:`, `chore:`), no generated `.jqwik-database` or `.vericode/` artifacts committed.

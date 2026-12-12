@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Architecture & Design Specs
+    url: https://github.com/chebupelka332-pro/vericode/tree/main/docs/specs
+    about: Review Vericode's hourglass architecture and language driver contracts before proposing major changes.
